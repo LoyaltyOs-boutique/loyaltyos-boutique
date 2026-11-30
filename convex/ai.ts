@@ -782,12 +782,14 @@ export const getRecentActivityCountsInternal = internalQuery({
     let lookbookViews = 0;
     let ordersPlaced = 0;
     let videoCallsRequested = 0;
+    let wishlistAdds = 0;
     for (const row of rows) {
       if (row.action === "like") likes += 1;
       else if (row.action === "cart_add") cartAdds += 1;
       else if (row.action === "lookbook_view") lookbookViews += 1;
       else if (row.action === "order_placed") ordersPlaced += 1;
       else if (row.action === "video_call_requested") videoCallsRequested += 1;
+      else if (row.action === "wishlist_add") wishlistAdds += 1;
       // event_link_click intentionally not surfaced in the summary prompt —
       // not part of the "likes/cart-adds/lookbook-views/orders" picture this
       // task scopes; nothing currently writes that action type either (Part
@@ -799,9 +801,10 @@ export const getRecentActivityCountsInternal = internalQuery({
     // getPurchaseSummaryInternal still reads unchanged).
     // videoCallsRequested (design spec 2026-11-25) — counts
     // "video_call_requested" rows inserted by videoCalls.requestVideoCall.
-    // The AI only ever receives this count, never the customer's phone
-    // number or which piece was requested.
-    return { likes, cartAdds, lookbookViews, ordersPlaced, videoCallsRequested };
+    // wishlistAdds (design spec 2026-11-30) — counts "wishlist_add" rows
+    // inserted by wishlist.addToWishlist. The AI only ever receives this
+    // count, never the customer's phone number or which piece was saved.
+    return { likes, cartAdds, lookbookViews, ordersPlaced, videoCallsRequested, wishlistAdds };
   },
 });
 
@@ -959,7 +962,7 @@ export const generateCustomerActivitySummary = internalAction({
     const activitySummaryLine =
       `In the last 7 days: ${activity.likes} like(s), ${activity.cartAdds} cart-add(s), ` +
       `${activity.lookbookViews} lookbook view(s), ${activity.ordersPlaced} order(s) placed, ` +
-      `${activity.videoCallsRequested} video call request(s).`;
+      `${activity.videoCallsRequested} video call request(s), ${activity.wishlistAdds} wishlist add(s).`;
     const purchaseSummaryLine =
       purchases.orderCount > 0
         ? `Purchase history: ${purchases.orderCount} order(s) totalling approximately ₹${totalSpendRupees}.`

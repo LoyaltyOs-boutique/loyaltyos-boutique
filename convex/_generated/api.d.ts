@@ -28,6 +28,7 @@ import type * as settings from "../settings.js";
 import type * as templates from "../templates.js";
 import type * as videoCalls from "../videoCalls.js";
 import type * as whatsapp from "../whatsapp.js";
+import type * as wishlist from "../wishlist.js";
 
 import type {
   ApiFromModules,
@@ -56,6 +57,7 @@ declare const fullApi: ApiFromModules<{
   templates: typeof templates;
   videoCalls: typeof videoCalls;
   whatsapp: typeof whatsapp;
+  wishlist: typeof wishlist;
 }>;
 
 /**

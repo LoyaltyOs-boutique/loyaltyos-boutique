@@ -336,6 +336,28 @@ export default defineSchema({
     // Full-text search over the stored search_text for the tab's search box.
     .searchIndex("search_video_calls", { searchField: "search_text" }),
 
+  /**
+   * Design spec: docs/superpowers/specs/2026-11-30-wishlist-and-bag-remove-design.md
+   *
+   * wishlist_items — a customer's saved-for-later pieces from the magic-link
+   * lookbook, so the wishlist survives a reopened link on any device. A NEW
+   * table, same ownership convention as order_requests/video_call_requests
+   * (own customer_id, own indexes) — no existing table or reader is touched.
+   * One row per (customer, piece); addToWishlist/removeFromWishlist enforce
+   * no-duplicate and silent-no-op semantics in code, not in the schema.
+   */
+  wishlist_items: defineTable({
+    customer_id: v.id("users"),
+    catalogue_item_id: v.id("catalogue_items"),
+    created_at: v.number(), // epoch ms — Date.now() at save
+  })
+    // Per-customer, newest-first read for getMyWishlist — same "equality
+    // then range" convention as order_requests.by_customer_created_at.
+    .index("by_customer_created_at", ["customer_id", "created_at"])
+    // Exact (customer, piece) lookup for the duplicate check in
+    // addToWishlist and the delete target in removeFromWishlist.
+    .index("by_customer_item", ["customer_id", "catalogue_item_id"]),
+
   /** PRD §6 Table `orders` — POS/hybrid checkouts; atomic with points application. */
   orders: defineTable({
     user_id: v.id("users"),
@@ -620,8 +642,12 @@ export default defineSchema({
       // most-active scoring and the AI activity summary include it with no
       // further code change (neither reader filters by action type).
       v.literal("video_call_requested"),
+      // Design spec: docs/superpowers/specs/2026-11-30-wishlist-and-bag-remove-design.md
+      // Inserted by wishlist.addToWishlist, same reasoning as
+      // video_call_requested directly above.
+      v.literal("wishlist_add"),
     ),
-    catalogue_item_id: v.optional(v.id("catalogue_items")), // cart_add / like / order_placed / video_call_requested
+    catalogue_item_id: v.optional(v.id("catalogue_items")), // cart_add / like / order_placed / video_call_requested / wishlist_add
     lookbook_id: v.optional(v.id("lookbooks")),              // lookbook_view
     event_id: v.optional(v.id("events")),                    // event_link_click
     created_at: v.number(), // epoch ms

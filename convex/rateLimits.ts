@@ -58,4 +58,12 @@ export const rateLimiter = new RateLimiter(components.rateLimiter, {
   // placeOrderByCustomer directly above: 5 requests / minute, capacity 5.
   // Design spec: docs/superpowers/specs/2026-11-25-video-consultations-design.md.
   requestVideoCallByCustomer: { kind: "token bucket", rate: 5, period: MINUTE, capacity: 5 },
+
+  // addToWishlist / removeFromWishlist — public, magic-link-gated wishlist
+  // actions (wishlist.ts). Keyed by the customer's own user_id. Looser than
+  // placeOrderByCustomer/requestVideoCallByCustomer since tapping a wishlist
+  // button is a lighter-weight, more frequent action: 30 requests / minute,
+  // capacity 30.
+  // Design spec: docs/superpowers/specs/2026-11-30-wishlist-and-bag-remove-design.md.
+  wishlistByCustomer: { kind: "token bucket", rate: 30, period: MINUTE, capacity: 30 },
 });
