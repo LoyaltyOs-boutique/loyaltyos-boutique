@@ -2013,6 +2013,60 @@ export function fetchMyRecentVideoCallRequests() {
   }).catch(() => []);
 }
 
+/**
+ * Design spec: docs/superpowers/specs/2026-11-30-wishlist-and-bag-remove-design.md
+ * Save a piece to the customer's wishlist (async). Magic-link gated, same
+ * session shape as requestVideoCallRemote above.
+ */
+export function addToWishlistRemote(catalogueItemId) {
+  const client = getConvex();
+  const session = getCustomerSession();
+  if (!client || !session) {
+    return Promise.resolve({ ok: false, error: 'Please reopen your link from WhatsApp.' });
+  }
+  return client.mutation(api.wishlist.addToWishlist, {
+    id: session.id,
+    token: session.token,
+    catalogue_item_id: catalogueItemId,
+  }).catch((err) => ({ ok: false, error: friendlyError(err) }));
+}
+
+/**
+ * Design spec: docs/superpowers/specs/2026-11-30-wishlist-and-bag-remove-design.md
+ * Remove a piece from the customer's wishlist (async). Magic-link gated,
+ * same session shape as addToWishlistRemote directly above.
+ */
+export function removeFromWishlistRemote(catalogueItemId) {
+  const client = getConvex();
+  const session = getCustomerSession();
+  if (!client || !session) {
+    return Promise.resolve({ ok: false, error: 'Please reopen your link from WhatsApp.' });
+  }
+  return client.mutation(api.wishlist.removeFromWishlist, {
+    id: session.id,
+    token: session.token,
+    catalogue_item_id: catalogueItemId,
+  }).catch((err) => ({ ok: false, error: friendlyError(err) }));
+}
+
+/**
+ * Design spec: docs/superpowers/specs/2026-11-30-wishlist-and-bag-remove-design.md
+ * Fetch this customer's saved catalogue_item_ids, newest first (async).
+ * Magic-link gated, same session shape as addToWishlistRemote above.
+ * Resolves to [] on any failure (no client, no session, or a thrown query) —
+ * this is a passive display read, never something the customer needs an
+ * error for.
+ */
+export function fetchMyWishlist() {
+  const client = getConvex();
+  const session = getCustomerSession();
+  if (!client || !session) return Promise.resolve([]);
+  return client.query(api.wishlist.getMyWishlist, {
+    id: session.id,
+    token: session.token,
+  }).catch(() => []);
+}
+
 /** Get all orders (async). MERCHANT-ONLY (Merchant Session Lock). */
 export function getOrders() {
   const client = getConvex();
@@ -2533,6 +2587,8 @@ let recentActivityHydrating = false;
 // video_call_requested (design spec 2026-11-25) -> purchase, same bucket as
 // order_placed/cart_add directly above — all three are piece-tied customer
 // interest signals and this icon set has no dedicated "consultation" key.
+// wishlist_add (design spec 2026-11-30) -> purchase, same reasoning again —
+// a wishlist save is another piece-tied customer interest signal.
 const ACTIVITY_KIND_TO_LOCAL_TYPE = {
   like: 'like',
   review: 'review',
@@ -2541,6 +2597,7 @@ const ACTIVITY_KIND_TO_LOCAL_TYPE = {
   event_link_click: 'campaign',
   order_placed: 'purchase',
   video_call_requested: 'purchase',
+  wishlist_add: 'purchase',
 };
 
 // Short plain-English text per activity kind — omits the item name whenever
@@ -2553,6 +2610,7 @@ function activityItemText(kind, itemTitle) {
   if (kind === 'event_link_click') return 'Opened an event link';
   if (kind === 'order_placed') return itemTitle ? `Placed an order · ${itemTitle}` : 'Placed an order';
   if (kind === 'video_call_requested') return itemTitle ? `Requested a video call · ${itemTitle}` : 'Requested a video call';
+  if (kind === 'wishlist_add') return itemTitle ? `Added to wishlist · ${itemTitle}` : 'Added to wishlist';
   return 'Submitted a review'; // kind === 'review'
 }
 

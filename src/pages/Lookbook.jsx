@@ -9,6 +9,7 @@ import {
   validateMagicToken, syncMagicLinkCustomer,
   trackCartAdd, trackLookbookView, hydrateCustomerCatalogue,
   placeOrderRemote, requestVideoCallRemote, fetchMyRecentVideoCallRequests,
+  addToWishlistRemote, removeFromWishlistRemote, fetchMyWishlist,
 } from '../lib/db.js';
 import { inr, inrFull, first, tierLabel, fmtDate, cls } from '../lib/util.js';
 import { ProductGallery } from '../components/ProductGallery.jsx';
@@ -35,7 +36,7 @@ export default function Lookbook() {
   const [customer, setCustomer] = useState(null);
   const [denied, setDenied] = useState(false);
   const [cart, setCart] = useState([]);
-  const [view, setView] = useState('feed'); // feed | cart | success
+  const [view, setView] = useState('feed'); // feed | cart | wishlist | success
   const [lastOrder, setLastOrder] = useState(null);
   const [gmbOpen, setGmbOpen] = useState(false);
   const [gmbStars, setGmbStars] = useState(0);
@@ -74,6 +75,14 @@ export default function Lookbook() {
   // the last 24 hours — fetched once below, then grown locally (never
   // refetched) as fresh requests succeed or hit the 24h duplicate case.
   const [recentVideoCallIds, setRecentVideoCallIds] = useState([]);
+  // Design spec: docs/superpowers/specs/2026-11-30-wishlist-and-bag-remove-design.md
+  // catalogue_item_ids this customer has saved, newest first — fetched once
+  // below, then kept in sync locally as the customer saves/removes/adds to
+  // bag. wishlistAnim mirrors likeAnim's pop-on-tap feedback; wishlistErr
+  // holds a per-piece error line shown when a save/remove call fails.
+  const [wishlistIds, setWishlistIds] = useState([]);
+  const [wishlistAnim, setWishlistAnim] = useState(null);
+  const [wishlistErr, setWishlistErr] = useState({});
   // Race-condition fix (2026-09-17), upgraded 2026-09-19 (see
   // docs/superpowers/specs/2026-09-19-lookbook-staleness-permanent-fix-design.md):
   // was a bare boolean that flipped true on ANY hydrateCustomerCatalogue
@@ -226,6 +235,16 @@ export default function Lookbook() {
     }
   }, [customer]);
 
+  // Design spec: docs/superpowers/specs/2026-11-30-wishlist-and-bag-remove-design.md
+  // Fetch once per real visit, same one-shot-ref pattern as videoCallIdsFetchedRef above.
+  const wishlistFetchedRef = useState(() => ({ done: false }))[0];
+  useEffect(() => {
+    if (customer && !wishlistFetchedRef.done) {
+      wishlistFetchedRef.done = true;
+      fetchMyWishlist().then((ids) => { if (Array.isArray(ids)) setWishlistIds(ids); });
+    }
+  }, [customer]);
+
   // `db` is a referentially-stable, mutated-in-place singleton (see src/lib/db.js
   // load()) — its object identity never changes, so React's Object.is dep check
   // would never see it as "changed" and this memo would never recompute after
@@ -284,6 +303,27 @@ export default function Lookbook() {
       setVideoCallErr((e) => ({ ...e, [item.id]: 'Something went wrong — please try again.' }));
     } finally {
       setVideoCallSending((s) => ({ ...s, [item.id]: false }));
+    }
+  };
+
+  // Design spec: docs/superpowers/specs/2026-11-30-wishlist-and-bag-remove-design.md
+  // Tap to save, tap again to remove — optimistic, reverted on failure.
+  const isWishlisted = (item) => wishlistIds.includes(item.id);
+  const toggleWishlist = async (item) => {
+    const wasSaved = isWishlisted(item);
+    setWishlistAnim(item.id);
+    setTimeout(() => setWishlistAnim(null), 400);
+    setWishlistErr((e) => ({ ...e, [item.id]: '' }));
+    setWishlistIds((ids) => (wasSaved ? ids.filter((id) => id !== item.id) : [...ids, item.id]));
+    try {
+      const res = wasSaved ? await removeFromWishlistRemote(item.id) : await addToWishlistRemote(item.id);
+      if (!res || !res.ok) {
+        setWishlistIds((ids) => (wasSaved ? (ids.includes(item.id) ? ids : [...ids, item.id]) : ids.filter((id) => id !== item.id)));
+        setWishlistErr((e) => ({ ...e, [item.id]: (res && res.error) || 'Something went wrong — please try again.' }));
+      }
+    } catch (err) {
+      setWishlistIds((ids) => (wasSaved ? (ids.includes(item.id) ? ids : [...ids, item.id]) : ids.filter((id) => id !== item.id)));
+      setWishlistErr((e) => ({ ...e, [item.id]: 'Something went wrong — please try again.' }));
     }
   };
 
@@ -394,6 +434,13 @@ export default function Lookbook() {
     // side-effect, sequential but independent of setCart above — never
     // awaited, never gates or rolls back the actual bag add.
     trackCartAdd(customer.id, item.id);
+    // Design spec: docs/superpowers/specs/2026-11-30-wishlist-and-bag-remove-design.md
+    // Once a saved piece is actually added to the bag, drop it from the
+    // wishlist — fire-and-forget, never gates or rolls back the bag add.
+    if (wishlistIds.includes(item.id)) {
+      setWishlistIds((ids) => ids.filter((id) => id !== item.id));
+      removeFromWishlistRemote(item.id);
+    }
     setChoosing(null);
   };
 
@@ -402,6 +449,10 @@ export default function Lookbook() {
   const setLineQty = (lineId, q) => setCart((c) => c
     .map((l) => (l.lineId !== lineId ? l : { ...l, qty: Math.max(0, Math.min(q, 10)) }))
     .filter((l) => l.qty > 0));
+
+  // Design spec: docs/superpowers/specs/2026-11-30-wishlist-and-bag-remove-design.md
+  // Remove a bag line immediately — no confirmation.
+  const removeLine = (lineId) => setCart((c) => c.filter((l) => l.lineId !== lineId));
 
   // Real checkout: send the purchase through Convex (server sources prices).
   // `method` maps to the payment preference the same way as before. On
@@ -454,6 +505,11 @@ export default function Lookbook() {
   };
 
   const reviewableItems = myOrders.flatMap((o) => o.items || []).filter((i) => !reviewedItemIds.includes(i.catalogueItemId));
+  // Design spec: docs/superpowers/specs/2026-11-30-wishlist-and-bag-remove-design.md
+  // Map saved ids onto real catalogue pieces, preserving wishlistIds' newest-
+  // first order; a deleted/missing piece has no catalogue match and is
+  // skipped, so a deleted piece never shows in the wishlist.
+  const wishlistItems = wishlistIds.map((id) => catalogue.find((c) => c.id === id)).filter(Boolean);
   const chat = customer.chat || [];
 
   return (
@@ -462,9 +518,14 @@ export default function Lookbook() {
       <header className="sticky top-0 z-40 bg-white/95 backdrop-blur border-b border-line">
         <div className="max-w-6xl mx-auto px-5 py-3 flex items-center justify-between">
           <img src={BRAND.logo} alt="85 Lansdowne" className="h-9 object-contain" />
-          <button onClick={() => setView(view === 'cart' ? 'feed' : 'cart')} className="relative btn-outline !py-1.5">
-            Bag {cart.length > 0 && <span className="absolute -top-1.5 -right-1.5 bg-gold text-white text-[10px] h-5 w-5 flex items-center justify-center">{cart.reduce((s, i) => s + i.qty, 0)}</span>}
-          </button>
+          <div className="flex items-center gap-2">
+            <button onClick={() => setView(view === 'wishlist' ? 'feed' : 'wishlist')} className="relative btn-outline !py-1.5">
+              Wishlist {wishlistIds.length > 0 && <span className="absolute -top-1.5 -right-1.5 bg-gold text-white text-[10px] h-5 w-5 flex items-center justify-center">{wishlistIds.length}</span>}
+            </button>
+            <button onClick={() => setView(view === 'cart' ? 'feed' : 'cart')} className="relative btn-outline !py-1.5">
+              Bag {cart.length > 0 && <span className="absolute -top-1.5 -right-1.5 bg-gold text-white text-[10px] h-5 w-5 flex items-center justify-center">{cart.reduce((s, i) => s + i.qty, 0)}</span>}
+            </button>
+          </div>
         </div>
       </header>
 
@@ -536,6 +597,18 @@ export default function Lookbook() {
                   <article key={item.id} className="animate-fadeUp group">
                     <div className="relative bg-mist overflow-hidden border border-line">
                       <ProductGallery piece={item} className="aspect-[3/4] w-full object-cover transition-transform duration-500 group-hover:scale-105" />
+                      {/* Design spec: docs/superpowers/specs/2026-11-30-wishlist-and-bag-remove-design.md */}
+                      <button
+                        onClick={() => toggleWishlist(item)}
+                        className={cls('absolute top-3 right-14 h-9 w-9 bg-white/90 border border-line flex items-center justify-center text-lg transition-transform cursor-pointer hover:scale-110', wishlistAnim === item.id && 'animate-pop')}
+                        aria-label="Wishlist"
+                      >
+                        <span className="text-gold">
+                          <svg width="16" height="16" viewBox="0 0 24 24" fill={isWishlisted(item) ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M6 3h12a1 1 0 0 1 1 1v17l-7-5-7 5V4a1 1 0 0 1 1-1Z" />
+                          </svg>
+                        </span>
+                      </button>
                       <button
                         onClick={() => { likeItem(customer.id, item.id); setLikeAnim(item.id); setTimeout(() => setLikeAnim(null), 400); }}
                         className={cls('absolute top-3 right-3 h-9 w-9 bg-white/90 border border-line flex items-center justify-center text-lg transition-transform cursor-pointer hover:scale-110', likeAnim === item.id && 'animate-pop')}
@@ -563,6 +636,7 @@ export default function Lookbook() {
                         <div className="text-xs text-steel mt-2">You've already requested a video call for this piece. Our stylist will WhatsApp you shortly.</div>
                       )}
                       {videoCallErr[item.id] && <div className="text-xs text-gold font-medium mt-2">{videoCallErr[item.id]}</div>}
+                      {wishlistErr[item.id] && <div className="text-xs text-gold font-medium mt-2">{wishlistErr[item.id]}</div>}
                     </div>
                   </article>
                 ))}
@@ -636,6 +710,7 @@ export default function Lookbook() {
                         <button onClick={() => setLineQty(i.lineId, i.qty + 1)} className="btn-ghost !px-3 !py-1">+</button>
                       </div>
                       <div className="w-24 text-right font-medium">{inr(i.price * i.qty)}</div>
+                      <button onClick={() => removeLine(i.lineId)} className="text-steel hover:text-ink text-xl" aria-label="Remove">×</button>
                     </div>
                   ))}
                 </div>
@@ -648,6 +723,38 @@ export default function Lookbook() {
                   <button onClick={() => { setPoints(0); setPayMethod('online'); setCheckoutErr(''); setCheckoutOpen(true); }} className="btn-ink">Checkout</button>
                 </div>
               </>
+            )}
+          </section>
+        )}
+
+        {view === 'wishlist' && (
+          <section className="py-10">
+            <h1 className="luxe-title text-3xl mb-6">Your wishlist</h1>
+            {wishlistItems.length === 0 ? (
+              <div className="border border-dashed border-line py-16 text-center text-steel">
+                Your wishlist is empty.
+                <div className="mt-5">
+                  <button onClick={() => setView('feed')} className="btn-ghost">Continue shopping</button>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {wishlistItems.map((item) => (
+                  <div key={item.id} className="card p-4 flex items-center gap-4">
+                    <img src={item.image_url} alt="" className="h-20 w-16 object-cover border border-line" />
+                    <div className="flex-1 min-w-0">
+                      <div className="font-medium truncate">{item.title}</div>
+                      <div className="text-sm text-steel mt-1">{inr(item.price)}</div>
+                    </div>
+                    <button onClick={() => openChooser(item)} disabled={cardSoldOut(item)} className="btn-outline !py-1.5 !px-3 text-[9px] disabled:opacity-40">{cardSoldOut(item) ? 'Out of stock' : 'Add to bag'}</button>
+                    <button
+                      onClick={() => { setWishlistIds((ids) => ids.filter((id) => id !== item.id)); removeFromWishlistRemote(item.id); }}
+                      className="text-steel hover:text-ink text-xl"
+                      aria-label="Remove"
+                    >×</button>
+                  </div>
+                ))}
+              </div>
             )}
           </section>
         )}
