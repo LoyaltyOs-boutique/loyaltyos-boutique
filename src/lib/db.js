@@ -977,6 +977,51 @@ export function cancelOrderRequestRemote(orderId) {
 }
 
 /**
+ * Design spec: docs/superpowers/specs/2026-12-01-alteration-tracking-design.md
+ * Shared label map for the 4 alteration statuses — used by the merchant
+ * Orders page and the customer My Orders view so the wording stays in sync.
+ */
+export const ALTERATION_STATUS_LABELS = {
+  requested: 'Requested',
+  accepted: 'Accepted',
+  in_process: 'In process',
+  done: 'Done',
+};
+
+/**
+ * Design spec: docs/superpowers/specs/2026-12-01-alteration-tracking-design.md
+ * MERCHANT-ONLY. Updates the alteration status/remark of one CUSTOM line
+ * inside an order (lineIndex into that order's items array). Same
+ * PROPAGATE-real-errors shape as cancelOrderRequestRemote directly above —
+ * returns the backend { ok, error } result, rejects on no session/offline.
+ */
+export function updateAlterationStatusRemote({ orderId, lineIndex, status, note }) {
+  const client = getConvex();
+  const session = merchantSessionArgs();
+  if (!client) return Promise.reject(new Error('Offline — Convex is not connected.'));
+  if (!session) return Promise.reject(new Error('Not logged in — please sign in again.'));
+  return client.mutation(api.orderRequests.updateAlterationStatus, { orderId, lineIndex, status, note, ...session });
+}
+
+/**
+ * Design spec: docs/superpowers/specs/2026-12-01-alteration-tracking-design.md
+ * Fetch this customer's latest 50 orders, newest first (async). Magic-link
+ * gated, same session shape as placeOrderRemote above. Resolves to [] on any
+ * failure (no client, no session, or a thrown query) — this is a passive
+ * display read, never something the customer needs an error for (same
+ * posture as fetchMyWishlist).
+ */
+export function fetchMyOrdersRemote() {
+  const client = getConvex();
+  const session = getCustomerSession();
+  if (!client || !session) return Promise.resolve([]);
+  return client.query(api.orderRequests.getMyOrderRequests, {
+    id: session.id,
+    token: session.token,
+  }).catch(() => []);
+}
+
+/**
  * Design spec: docs/superpowers/specs/2026-11-25-video-consultations-design.md
  * Three merchant bridges over convex/videoCalls.ts, written exactly like the
  * matching order-requests bridges directly above (same session handling,

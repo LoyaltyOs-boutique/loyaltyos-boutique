@@ -10,6 +10,7 @@ import {
   trackCartAdd, trackLookbookView, hydrateCustomerCatalogue,
   placeOrderRemote, requestVideoCallRemote, fetchMyRecentVideoCallRequests,
   addToWishlistRemote, removeFromWishlistRemote, fetchMyWishlist,
+  fetchMyOrdersRemote, ALTERATION_STATUS_LABELS,
 } from '../lib/db.js';
 import { inr, inrFull, first, tierLabel, fmtDate, cls } from '../lib/util.js';
 import { ProductGallery } from '../components/ProductGallery.jsx';
@@ -20,6 +21,17 @@ const useDb = () => {
   const [, setV] = useState(0);
   useEffect(() => subscribe(() => setV((v) => v + 1)), []);
   return getData();
+};
+
+// Design spec: docs/superpowers/specs/2026-12-01-alteration-tracking-design.md
+const ALTERATION_STATUSES = ['requested', 'accepted', 'in_process', 'done'];
+// Latest alteration_history entry's timestamp for one tracker step, or null
+// if that step has no history entry yet.
+const latestHistoryDateForStep = (history, step) => {
+  if (!Array.isArray(history) || history.length === 0) return null;
+  const matches = history.filter((h) => h.status === step);
+  if (matches.length === 0) return null;
+  return matches.reduce((a, b) => (b.at > a.at ? b : a)).at;
 };
 const goldBurst = () => {
   confetti({
@@ -36,7 +48,7 @@ export default function Lookbook() {
   const [customer, setCustomer] = useState(null);
   const [denied, setDenied] = useState(false);
   const [cart, setCart] = useState([]);
-  const [view, setView] = useState('feed'); // feed | cart | wishlist | success
+  const [view, setView] = useState('feed'); // feed | cart | wishlist | orders | success
   const [lastOrder, setLastOrder] = useState(null);
   const [gmbOpen, setGmbOpen] = useState(false);
   const [gmbStars, setGmbStars] = useState(0);
@@ -83,6 +95,12 @@ export default function Lookbook() {
   const [wishlistIds, setWishlistIds] = useState([]);
   const [wishlistAnim, setWishlistAnim] = useState(null);
   const [wishlistErr, setWishlistErr] = useState({});
+  // Design spec: docs/superpowers/specs/2026-12-01-alteration-tracking-design.md
+  // Named lookbookOrders (not myOrders) to avoid colliding with the existing
+  // local myOrders below (legacy purchase-order ledger, unrelated table).
+  const [lookbookOrders, setLookbookOrders] = useState([]);
+  const [ordersLoading, setOrdersLoading] = useState(false);
+  const [ordersLoaded, setOrdersLoaded] = useState(false);
   // Race-condition fix (2026-09-17), upgraded 2026-09-19 (see
   // docs/superpowers/specs/2026-09-19-lookbook-staleness-permanent-fix-design.md):
   // was a bare boolean that flipped true on ANY hydrateCustomerCatalogue
@@ -244,6 +262,29 @@ export default function Lookbook() {
       fetchMyWishlist().then((ids) => { if (Array.isArray(ids)) setWishlistIds(ids); });
     }
   }, [customer]);
+
+  // Design spec: docs/superpowers/specs/2026-12-01-alteration-tracking-design.md
+  // Re-fetched every time the My Orders view is opened (not just the first
+  // time), so a new order or a merchant alteration update shows up without a
+  // full page refresh. ordersLoaded still gates which UI state renders below:
+  // on the very first open it's false, so "Loading…" shows; on later opens
+  // it's already true, so the current list stays on screen (no flicker to
+  // empty, no Loading line) until the fresh rows replace it. The `live` flag
+  // ignores a response that resolves after the customer has already left the
+  // orders view.
+  useEffect(() => {
+    if (view !== 'orders') return;
+    let live = true;
+    setOrdersLoading(true);
+    fetchMyOrdersRemote()
+      .then((rows) => {
+        if (!live) return;
+        setLookbookOrders(Array.isArray(rows) ? rows : []);
+        setOrdersLoaded(true);
+      })
+      .finally(() => { if (live) setOrdersLoading(false); });
+    return () => { live = false; };
+  }, [view]);
 
   // `db` is a referentially-stable, mutated-in-place singleton (see src/lib/db.js
   // load()) — its object identity never changes, so React's Object.is dep check
@@ -519,11 +560,14 @@ export default function Lookbook() {
         <div className="max-w-6xl mx-auto px-5 py-3 flex items-center justify-between">
           <img src={BRAND.logo} alt="85 Lansdowne" className="h-9 object-contain" />
           <div className="flex items-center gap-2">
-            <button onClick={() => setView(view === 'wishlist' ? 'feed' : 'wishlist')} className="relative btn-outline !py-1.5">
+            <button onClick={() => setView(view === 'wishlist' ? 'feed' : 'wishlist')} className="relative btn-outline !py-1.5 !px-3">
               Wishlist {wishlistIds.length > 0 && <span className="absolute -top-1.5 -right-1.5 bg-gold text-white text-[10px] h-5 w-5 flex items-center justify-center">{wishlistIds.length}</span>}
             </button>
-            <button onClick={() => setView(view === 'cart' ? 'feed' : 'cart')} className="relative btn-outline !py-1.5">
+            <button onClick={() => setView(view === 'cart' ? 'feed' : 'cart')} className="relative btn-outline !py-1.5 !px-3">
               Bag {cart.length > 0 && <span className="absolute -top-1.5 -right-1.5 bg-gold text-white text-[10px] h-5 w-5 flex items-center justify-center">{cart.reduce((s, i) => s + i.qty, 0)}</span>}
+            </button>
+            <button onClick={() => setView(view === 'orders' ? 'feed' : 'orders')} className="btn-outline !py-1.5 !px-3">
+              Orders
             </button>
           </div>
         </div>
@@ -754,6 +798,83 @@ export default function Lookbook() {
                     >×</button>
                   </div>
                 ))}
+              </div>
+            )}
+          </section>
+        )}
+
+        {view === 'orders' && (
+          <section className="py-10">
+            <h1 className="luxe-title text-3xl mb-6">My Orders</h1>
+            {ordersLoading && !ordersLoaded && <div className="text-sm text-steel">Loading…</div>}
+            {!ordersLoading && ordersLoaded && lookbookOrders.length === 0 && (
+              <div className="border border-dashed border-line py-16 text-center text-steel">
+                No orders yet.
+                <div className="mt-5">
+                  <button onClick={() => setView('feed')} className="btn-ghost">Continue shopping</button>
+                </div>
+              </div>
+            )}
+            {ordersLoaded && lookbookOrders.length > 0 && (
+              <div className="space-y-4">
+                {lookbookOrders.map((order) => {
+                  const cancelled = order.status === 'cancelled';
+                  return (
+                    <div key={order._id} className="card p-4">
+                      <div className="flex items-center justify-between mb-3">
+                        <span className="text-sm text-steel">{fmtDate(order.created_at)}</span>
+                        <span className={cls('text-xs uppercase tracking-wide2', cancelled ? 'text-steel' : 'text-gold')}>
+                          {cancelled ? 'Cancelled' : 'Placed'}
+                        </span>
+                      </div>
+                      <div className="space-y-3">
+                        {order.items.map((line, i) => {
+                          const label = sizeLabel(line.size);
+                          const currentIdx = ALTERATION_STATUSES.indexOf(line.alteration_status || 'requested');
+                          return (
+                            <div key={i} className="border-t border-line pt-3 first:border-0 first:pt-0">
+                              <div className="font-medium">{line.title}</div>
+                              <div className="text-sm text-steel mt-0.5">
+                                {label ? `${label} · ` : ''}Qty {line.qty} · {inr(line.price_paise / 100)}
+                              </div>
+                              {line.size === 'CUSTOM' && !cancelled && (
+                                <div className="flex items-start mt-3">
+                                  {ALTERATION_STATUSES.map((s, idx) => {
+                                    const done = idx <= currentIdx;
+                                    // A later (grey) step never shows a date, even if the
+                                    // merchant previously moved status forward through it and
+                                    // then back (e.g. Done -> In process leaves a stale "done"
+                                    // history entry). "Requested" with no history entry yet
+                                    // falls back to the order's own created_at.
+                                    const dateMs = done
+                                      ? (latestHistoryDateForStep(line.alteration_history, s) ?? (idx === 0 ? order.created_at : null))
+                                      : null;
+                                    return (
+                                      <div key={s} className="flex-1 flex flex-col items-center text-center">
+                                        <div className="flex items-center w-full">
+                                          {idx > 0 && <div className={cls('flex-1 h-px', idx <= currentIdx ? 'bg-gold' : 'bg-line')} />}
+                                          <div className={cls('h-2.5 w-2.5 rounded-full shrink-0', done ? 'bg-gold' : 'bg-line')} />
+                                          {idx < ALTERATION_STATUSES.length - 1 && <div className={cls('flex-1 h-px', idx < currentIdx ? 'bg-gold' : 'bg-line')} />}
+                                        </div>
+                                        <div className={cls('text-[9px] mt-1 leading-tight', done ? 'text-ink' : 'text-steel')}>
+                                          {ALTERATION_STATUS_LABELS[s]}
+                                        </div>
+                                        {dateMs && <div className="text-[8px] text-steel leading-tight">{fmtDate(dateMs)}</div>}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                              {line.size === 'CUSTOM' && line.alteration_note && (
+                                <div className="text-xs text-steel mt-2 italic">Note from 85 Lansdowne: {line.alteration_note}</div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </section>

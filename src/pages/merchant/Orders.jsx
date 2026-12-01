@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   fetchOrderRequestsByDate, searchOrderRequestsRemote, cancelOrderRequestRemote,
+  updateAlterationStatusRemote, ALTERATION_STATUS_LABELS,
   friendlyError,
 } from '../../lib/db.js';
-import { inr } from '../../lib/util.js';
+import { inr, cls } from '../../lib/util.js';
 import { Empty } from '../../components/ui.jsx';
 
 // Build Step 4.
@@ -13,6 +14,8 @@ import { Empty } from '../../components/ui.jsx';
 
 const PAGE = 20; // date-mode page size (spec Step 4c)
 const KOLKATA = 'Asia/Kolkata';
+// Design spec: docs/superpowers/specs/2026-12-01-alteration-tracking-design.md
+const ALTERATION_STATUSES = ['requested', 'accepted', 'in_process', 'done'];
 
 // Today's calendar day in India time, as a "YYYY-MM-DD" string for the date
 // input. en-CA gives that exact zero-padded shape.
@@ -85,6 +88,16 @@ export default function Orders() {
   const [confirmId, setConfirmId] = useState(null);
   const [cancelling, setCancelling] = useState(false);
 
+  // Design spec: docs/superpowers/specs/2026-12-01-alteration-tracking-design.md
+  // Which custom line's "Update alteration" panel is open, keyed
+  // `${row._id}:${i}`, plus that panel's own draft status/remark/save state.
+  const [openAlteration, setOpenAlteration] = useState(null);
+  const [altStatus, setAltStatus] = useState('requested');
+  const [altNote, setAltNote] = useState('');
+  const [altSaving, setAltSaving] = useState(false);
+  const [altErr, setAltErr] = useState('');
+  const [altSaved, setAltSaved] = useState(false);
+
   // Counts every date-page load. A response is honoured only if its load is
   // still the latest one, so a slow reply from an earlier page or date never
   // overwrites what the user moved on to.
@@ -126,6 +139,7 @@ export default function Orders() {
     setCursorStack([null]);
     setConfirmId(null);
     setOpenMeasure(null);
+    setOpenAlteration(null);
     const { fromMs, toMs } = istDayWindow(dateValue);
     const mySeq = loadSeq.current + 1;
     loadSeq.current = mySeq;
@@ -156,6 +170,7 @@ export default function Orders() {
       setErr('');
       setConfirmId(null);
       setOpenMeasure(null);
+      setOpenAlteration(null);
       searchOrderRequestsRemote(q.trim())
         .then((res) => { if (live) setRows(res || []); })
         .catch((e) => { if (live) { setRows([]); setErr(friendlyError(e)); } })
@@ -187,6 +202,33 @@ export default function Orders() {
       .then(() => { setConfirmId(null); reloadCurrent(); })
       .catch((e) => setErr(friendlyError(e)))
       .finally(() => setCancelling(false));
+  };
+
+  // Design spec: docs/superpowers/specs/2026-12-01-alteration-tracking-design.md
+  // Opens/closes the "Update alteration" panel for one CUSTOM line, seeding
+  // the draft with that line's current status/remark so saving a status
+  // change never wipes an existing remark by accident.
+  const toggleAlteration = (row, i, line) => {
+    const key = `${row._id}:${i}`;
+    if (openAlteration === key) { setOpenAlteration(null); return; }
+    setOpenAlteration(key);
+    setAltStatus(line.alteration_status || 'requested');
+    setAltNote(line.alteration_note || '');
+    setAltErr('');
+    setAltSaved(false);
+  };
+
+  const saveAlteration = (row, i) => {
+    setAltSaving(true);
+    setAltErr('');
+    setAltSaved(false);
+    updateAlterationStatusRemote({ orderId: row._id, lineIndex: i, status: altStatus, note: altNote })
+      .then((res) => {
+        if (res && res.ok) { setAltSaved(true); reloadCurrent(); }
+        else setAltErr((res && res.error) || 'Could not save. Please try again.');
+      })
+      .catch((e) => setAltErr(friendlyError(e)))
+      .finally(() => setAltSaving(false));
   };
 
   return (
@@ -235,6 +277,57 @@ export default function Orders() {
                             </div>
                           )}
                         </>
+                      )}
+                      {line.size === 'CUSTOM' && (
+                        <div className="mt-1">
+                          <span className="inline-block border border-gold text-gold text-[10px] uppercase tracking-wide2 px-2 py-0.5">
+                            Alteration · {ALTERATION_STATUS_LABELS[line.alteration_status || 'requested']}
+                          </span>
+                          {row.status !== 'cancelled' && (
+                            <>
+                              {' '}
+                              <button onClick={() => toggleAlteration(row, i, line)} className="btn-ghost !px-2 !py-1.5 text-[11px]">
+                                Update alteration
+                              </button>
+                              {openAlteration === `${row._id}:${i}` && (
+                                <div className="mt-1.5 space-y-1.5 max-w-xs">
+                                  <div className="flex flex-wrap gap-1.5">
+                                    {ALTERATION_STATUSES.map((s) => (
+                                      <button
+                                        key={s}
+                                        type="button"
+                                        onClick={() => { setAltStatus(s); setAltSaved(false); }}
+                                        className={cls(
+                                          'px-3 py-1.5 border text-[11px] tracking-wide2 uppercase transition-colors',
+                                          altStatus === s ? 'border-gold bg-gold-soft/40 text-ink' : 'border-line text-steel hover:border-gold',
+                                        )}
+                                      >
+                                        {ALTERATION_STATUS_LABELS[s]}
+                                      </button>
+                                    ))}
+                                  </div>
+                                  <textarea
+                                    value={altNote}
+                                    onChange={(e) => { setAltNote(e.target.value.slice(0, 300)); setAltSaved(false); }}
+                                    placeholder="Remark for the customer"
+                                    rows={2}
+                                    maxLength={300}
+                                    className="input text-xs"
+                                  />
+                                  <div className="text-[10px] text-steel text-right">{altNote.length}/300</div>
+                                  {line.alteration_updated_at && (
+                                    <div className="text-[10px] text-steel">Last updated {fmtWhen(line.alteration_updated_at)}</div>
+                                  )}
+                                  {altErr && <div className="text-red-600 text-[10px]">{altErr}</div>}
+                                  {altSaved && !altErr && <div className="text-xs text-gold">Saved</div>}
+                                  <button onClick={() => saveAlteration(row, i)} disabled={altSaving} className="btn-gold !px-2 !py-1.5 text-[11px] disabled:opacity-40">
+                                    {altSaving ? 'Saving…' : 'Save'}
+                                  </button>
+                                </div>
+                              )}
+                            </>
+                          )}
+                        </div>
                       )}
                     </div>
                   ))}
