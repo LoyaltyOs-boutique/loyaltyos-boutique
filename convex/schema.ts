@@ -284,6 +284,40 @@ export default defineSchema({
             notes: v.optional(v.string()),
           }),
         ),
+        // Design spec: docs/superpowers/specs/2026-12-01-alteration-tracking-design.md
+        // Present only for CUSTOM lines. Missing on an old CUSTOM line is read
+        // as "requested" (the automatic default) by the reading code, not
+        // backfilled. Optional so every existing row stays valid.
+        alteration_status: v.optional(
+          v.union(
+            v.literal("requested"),
+            v.literal("accepted"),
+            v.literal("in_process"),
+            v.literal("done"),
+          ),
+        ),
+        // Merchant's free-text remark for this alteration line (max 300
+        // chars, trimmed, enforced in orderRequests.ts). Shown to the
+        // customer as "Note from 85 Lansdowne".
+        alteration_note: v.optional(v.string()),
+        // epoch ms — Date.now() at the last status/remark update.
+        alteration_updated_at: v.optional(v.number()),
+        // Append-only log of status/remark changes, capped to the latest 20
+        // entries (enforced in orderRequests.ts) so the document stays small.
+        alteration_history: v.optional(
+          v.array(
+            v.object({
+              status: v.union(
+                v.literal("requested"),
+                v.literal("accepted"),
+                v.literal("in_process"),
+                v.literal("done"),
+              ),
+              note: v.optional(v.string()),
+              at: v.number(), // epoch ms
+            }),
+          ),
+        ),
       }),
     ),
     subtotal_paise: v.number(), // PAISE — sum of price_paise * qty across lines

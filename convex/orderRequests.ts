@@ -254,13 +254,50 @@ export const placeOrderRequest = mutation({
   },
 });
 
+// Design spec: docs/superpowers/specs/2026-12-01-alteration-tracking-design.md
+type AlterationStatus = "requested" | "accepted" | "in_process" | "done";
+
+type OrderLine = {
+  catalogue_item_id: Id<"catalogue_items">;
+  title: string;
+  price_paise: number;
+  size: "S" | "M" | "L" | "XL" | "XXL" | "FREE" | "ONE" | "CUSTOM" | "NONE";
+  qty: number;
+  measurements?: {
+    unit: "cm" | "in";
+    bust: number;
+    waist: number;
+    hip: number;
+    shoulder: number;
+    top_length: number;
+    sleeve_length?: number;
+    armhole?: number;
+    bottom_length?: number;
+    height?: number;
+    notes?: string;
+  };
+  alteration_status?: AlterationStatus;
+  alteration_note?: string;
+  alteration_updated_at?: number;
+  alteration_history?: Array<{ status: AlterationStatus; note?: string; at: number }>;
+};
+
+// A CUSTOM line with no stored alteration_status is read as "requested" (the
+// automatic default) — never backfilled, just defaulted at read time, in
+// both the merchant projection below and getMyOrderRequests. Non-CUSTOM lines
+// are returned unchanged (they never carry alteration fields).
+function withAlterationDefault(line: OrderLine): OrderLine {
+  if (line.size !== "CUSTOM") return line;
+  return { ...line, alteration_status: line.alteration_status ?? "requested" };
+}
+
 // Thin merchant-facing projection of one order row + its customer name/mobile.
 async function toMerchantOrder(
   ctx: { db: { get: (id: Id<"users">) => Promise<{ name: string; mobile: string } | null> } },
   row: {
     _id: Id<"order_requests">;
     customer_id: Id<"users">;
-    items: unknown;
+    items: OrderLine[];
     subtotal_paise: number;
     payment_preference: "online" | "offline";
     payment_status: "not_collected";
@@ -275,7 +312,7 @@ async function toMerchantOrder(
     customer_id: row.customer_id,
     customerName: customer?.name ?? "Unknown",
     customerMobile: customer?.mobile ?? "",
-    items: row.items,
+    items: row.items.map(withAlterationDefault),
     subtotal_paise: row.subtotal_paise,
     payment_preference: row.payment_preference,
     payment_status: row.payment_status,
@@ -284,6 +321,63 @@ async function toMerchantOrder(
     created_at: row.created_at,
   };
 }
+
+/**
+ * getMyOrderRequests — PUBLIC, magic-link gated passive read ("My Orders").
+ * Validates the caller exactly like getMyWishlist (never throws — returns []
+ * on any invalid-link condition since this is a passive display read, not an
+ * action the customer is trying to take). Returns the customer's latest 50
+ * orders, newest first, with the same CUSTOM "requested" default applied to
+ * each alteration line. Never returns customer_id, search_text or another
+ * customer's data.
+ */
+export const getMyOrderRequests = query({
+  args: {
+    id: v.string(),
+    token: v.string(),
+  },
+  handler: async (ctx, { id, token }) => {
+    // --- Magic-link validation (mirrors getMyWishlist) ---
+    const customer = await ctx.db
+      .query("users")
+      .withIndex("by_magic_token", (q) => q.eq("magic_token", token))
+      .first();
+    if (!customer || customer.role !== "customer") return [];
+    if (String(customer._id) !== id) return [];
+    if (customer.is_deleted === true) return [];
+    const createdAt = customer.magic_token_created_at;
+    if (!createdAt || Number.isNaN(createdAt)) return [];
+    if (Date.now() > createdAt + MAGIC_LINK_DAYS * DAY_MS) return [];
+
+    const orders = await ctx.db
+      .query("order_requests")
+      .withIndex("by_customer_created_at", (q) => q.eq("customer_id", customer._id))
+      .order("desc")
+      .take(50);
+
+    return orders.map((order) => ({
+      _id: order._id,
+      created_at: order.created_at,
+      status: order.status,
+      subtotal_paise: order.subtotal_paise,
+      payment_preference: order.payment_preference,
+      items: (order.items as OrderLine[]).map((line) => {
+        const { alteration_status } = withAlterationDefault(line);
+        return {
+          title: line.title,
+          size: line.size,
+          qty: line.qty,
+          price_paise: line.price_paise,
+          measurements: line.measurements,
+          alteration_status,
+          alteration_note: line.alteration_note,
+          alteration_updated_at: line.alteration_updated_at,
+          alteration_history: line.alteration_history,
+        };
+      }),
+    }));
+  },
+});
 
 const MAX_DATE_WINDOW_MS = 2 * DAY_MS; // toMs - fromMs must be at most 2 days
 
@@ -373,5 +467,67 @@ export const cancelOrderRequest = mutation({
 
     await ctx.db.patch(orderId, { status: "cancelled", cancelled_at: Date.now() });
     return { ok: true, alreadyCancelled: false };
+  },
+});
+
+/**
+ * updateAlterationStatus — MERCHANT-ONLY. Sets the alteration status and/or
+ * remark of one CUSTOM line inside an order (merchant may move the status
+ * backward to fix a mistake). Refused on a cancelled order or a non-CUSTOM
+ * line. Every update stores a timestamp and appends to a history capped at
+ * the latest 20 entries. No rate limit — merchant-only, same as
+ * cancelOrderRequest above.
+ * Design spec: docs/superpowers/specs/2026-12-01-alteration-tracking-design.md
+ */
+export const updateAlterationStatus = mutation({
+  args: {
+    userId: v.id("users"),
+    token: v.string(),
+    orderId: v.id("order_requests"),
+    lineIndex: v.number(),
+    status: v.union(
+      v.literal("requested"),
+      v.literal("accepted"),
+      v.literal("in_process"),
+      v.literal("done"),
+    ),
+    note: v.optional(v.string()),
+  },
+  handler: async (ctx, { userId, token, orderId, lineIndex, status, note }) => {
+    await requireMerchantSession(ctx, userId, token);
+
+    const order = await ctx.db.get(orderId);
+    if (!order) {
+      return { ok: false, error: "Order not found." };
+    }
+    if (order.status === "cancelled") {
+      return { ok: false, error: "This order is cancelled." };
+    }
+    const items = order.items as OrderLine[];
+    if (!Number.isInteger(lineIndex) || lineIndex < 0 || lineIndex >= items.length || items[lineIndex].size !== "CUSTOM") {
+      return { ok: false, error: "Only custom-size pieces have alteration status." };
+    }
+
+    let trimmedNote: string | undefined = note?.trim();
+    if (trimmedNote && trimmedNote.length > 300) {
+      return { ok: false, error: "Remark is too long (max 300 characters)." };
+    }
+    if (trimmedNote === "") trimmedNote = undefined;
+
+    const now = Date.now();
+    const updatedItems = items.map((line, i) => {
+      if (i !== lineIndex) return line;
+      const history = [...(line.alteration_history ?? []), { status, note: trimmedNote, at: now }].slice(-20);
+      return {
+        ...line,
+        alteration_status: status,
+        alteration_note: trimmedNote,
+        alteration_updated_at: now,
+        alteration_history: history,
+      };
+    });
+
+    await ctx.db.patch(orderId, { items: updatedItems });
+    return { ok: true };
   },
 });
