@@ -62,6 +62,10 @@ export default function Lookbook() {
   const [points, setPoints] = useState(0);
   const [payMethod, setPayMethod] = useState('online');
   const [likeAnim, setLikeAnim] = useState(null);
+  // Design spec: docs/superpowers/specs/2026-12-03-heart-wishlist-and-back-design.md
+  // Per-piece in-flight guard so a double-tap on the merged heart can never
+  // fire two wishlist requests (and double-write a like) for the same piece.
+  const [pendingHearts, setPendingHearts] = useState(() => new Set());
   // Size & quantity chooser (Customer purchases, Step 3). `choosing` holds the
   // piece whose chooser is open, or null when closed. The rest are the form
   // the chooser collects before a bag line is built.
@@ -90,10 +94,10 @@ export default function Lookbook() {
   // Design spec: docs/superpowers/specs/2026-11-30-wishlist-and-bag-remove-design.md
   // catalogue_item_ids this customer has saved, newest first — fetched once
   // below, then kept in sync locally as the customer saves/removes/adds to
-  // bag. wishlistAnim mirrors likeAnim's pop-on-tap feedback; wishlistErr
-  // holds a per-piece error line shown when a save/remove call fails.
+  // bag. wishlistErr holds a per-piece error line shown when a save/remove
+  // call fails. (The merged heart's pop animation reuses likeAnim — see
+  // docs/superpowers/specs/2026-12-03-heart-wishlist-and-back-design.md.)
   const [wishlistIds, setWishlistIds] = useState([]);
-  const [wishlistAnim, setWishlistAnim] = useState(null);
   const [wishlistErr, setWishlistErr] = useState({});
   // Design spec: docs/superpowers/specs/2026-12-01-alteration-tracking-design.md
   // Named lookbookOrders (not myOrders) to avoid colliding with the existing
@@ -352,8 +356,6 @@ export default function Lookbook() {
   const isWishlisted = (item) => wishlistIds.includes(item.id);
   const toggleWishlist = async (item) => {
     const wasSaved = isWishlisted(item);
-    setWishlistAnim(item.id);
-    setTimeout(() => setWishlistAnim(null), 400);
     setWishlistErr((e) => ({ ...e, [item.id]: '' }));
     setWishlistIds((ids) => (wasSaved ? ids.filter((id) => id !== item.id) : [...ids, item.id]));
     try {
@@ -365,6 +367,27 @@ export default function Lookbook() {
     } catch (err) {
       setWishlistIds((ids) => (wasSaved ? (ids.includes(item.id) ? ids : [...ids, item.id]) : ids.filter((id) => id !== item.id)));
       setWishlistErr((e) => ({ ...e, [item.id]: 'Something went wrong — please try again.' }));
+    }
+  };
+
+  // Design spec: docs/superpowers/specs/2026-12-03-heart-wishlist-and-back-design.md
+  // The single card heart now IS the wishlist toggle (toggleWishlist above,
+  // unchanged) plus an old-style like on a genuine add — never on a remove,
+  // since likes have no backend unlike. The item.likedBy check stops a
+  // same-session re-add (remove then add again) from writing a second like.
+  const toggleHeart = async (item) => {
+    if (pendingHearts.has(item.id)) return;
+    const wasSaved = isWishlisted(item);
+    setPendingHearts((s) => new Set(s).add(item.id));
+    setLikeAnim(item.id);
+    setTimeout(() => setLikeAnim(null), 400);
+    try {
+      await toggleWishlist(item);
+      if (!wasSaved && !(Array.isArray(item.likedBy) && item.likedBy.includes(customer.id))) {
+        likeItem(customer.id, item.id);
+      }
+    } finally {
+      setPendingHearts((s) => { const next = new Set(s); next.delete(item.id); return next; });
     }
   };
 
@@ -475,13 +498,9 @@ export default function Lookbook() {
     // side-effect, sequential but independent of setCart above — never
     // awaited, never gates or rolls back the actual bag add.
     trackCartAdd(customer.id, item.id);
-    // Design spec: docs/superpowers/specs/2026-11-30-wishlist-and-bag-remove-design.md
-    // Once a saved piece is actually added to the bag, drop it from the
-    // wishlist — fire-and-forget, never gates or rolls back the bag add.
-    if (wishlistIds.includes(item.id)) {
-      setWishlistIds((ids) => ids.filter((id) => id !== item.id));
-      removeFromWishlistRemote(item.id);
-    }
+    // Design spec: docs/superpowers/specs/2026-12-03-heart-wishlist-and-back-design.md
+    // Adding a saved piece to the bag no longer removes it from the wishlist
+    // — the heart stays filled; only the × on the wishlist page removes it.
     setChoosing(null);
   };
 
@@ -641,24 +660,19 @@ export default function Lookbook() {
                   <article key={item.id} className="animate-fadeUp group">
                     <div className="relative bg-mist overflow-hidden border border-line">
                       <ProductGallery piece={item} className="aspect-[3/4] w-full object-cover transition-transform duration-500 group-hover:scale-105" />
-                      {/* Design spec: docs/superpowers/specs/2026-11-30-wishlist-and-bag-remove-design.md */}
+                      {/* Design spec: docs/superpowers/specs/2026-12-03-heart-wishlist-and-back-design.md */}
                       <button
-                        onClick={() => toggleWishlist(item)}
-                        className={cls('absolute top-3 right-14 h-9 w-9 bg-white/90 border border-line flex items-center justify-center text-lg transition-transform cursor-pointer hover:scale-110', wishlistAnim === item.id && 'animate-pop')}
-                        aria-label="Wishlist"
+                        onClick={() => toggleHeart(item)}
+                        disabled={pendingHearts.has(item.id)}
+                        className={cls('absolute top-3 right-3 h-9 w-9 bg-white/90 border border-line flex items-center justify-center text-lg transition-transform cursor-pointer hover:scale-110 disabled:opacity-60 disabled:cursor-default disabled:hover:scale-100', likeAnim === item.id && 'animate-pop')}
+                        aria-label="Like"
+                        aria-pressed={isWishlisted(item)}
                       >
                         <span className="text-gold">
                           <svg width="16" height="16" viewBox="0 0 24 24" fill={isWishlisted(item) ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                            <path d="M6 3h12a1 1 0 0 1 1 1v17l-7-5-7 5V4a1 1 0 0 1 1-1Z" />
+                            <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78Z" />
                           </svg>
                         </span>
-                      </button>
-                      <button
-                        onClick={() => { likeItem(customer.id, item.id); setLikeAnim(item.id); setTimeout(() => setLikeAnim(null), 400); }}
-                        className={cls('absolute top-3 right-3 h-9 w-9 bg-white/90 border border-line flex items-center justify-center text-lg transition-transform cursor-pointer hover:scale-110', likeAnim === item.id && 'animate-pop')}
-                        aria-label="Like"
-                      >
-                        <span className={cls('text-gold', item.likes > 0 && 'drop-shadow')}>♥</span>
                       </button>
                       {item.likes > 0 && <div className="absolute bottom-3 left-3 bg-white/90 border border-line px-2 py-0.5 text-[10px] tracking-wide2 uppercase text-steel">{item.likes} loved</div>}
                     </div>
@@ -731,6 +745,7 @@ export default function Lookbook() {
 
         {view === 'cart' && (
           <section className="py-10">
+            <button type="button" onClick={() => setView('feed')} className="mb-4 inline-flex items-center gap-1 text-[11px] uppercase tracking-wide2 text-steel hover:text-gold transition-colors">← Back</button>
             <h1 className="luxe-title text-3xl mb-6">Your bag</h1>
             {cart.length === 0 ? (
               <div className="border border-dashed border-line py-16 text-center text-steel">
@@ -773,6 +788,7 @@ export default function Lookbook() {
 
         {view === 'wishlist' && (
           <section className="py-10">
+            <button type="button" onClick={() => setView('feed')} className="mb-4 inline-flex items-center gap-1 text-[11px] uppercase tracking-wide2 text-steel hover:text-gold transition-colors">← Back</button>
             <h1 className="luxe-title text-3xl mb-6">Your wishlist</h1>
             {wishlistItems.length === 0 ? (
               <div className="border border-dashed border-line py-16 text-center text-steel">
@@ -805,6 +821,7 @@ export default function Lookbook() {
 
         {view === 'orders' && (
           <section className="py-10">
+            <button type="button" onClick={() => setView('feed')} className="mb-4 inline-flex items-center gap-1 text-[11px] uppercase tracking-wide2 text-steel hover:text-gold transition-colors">← Back</button>
             <h1 className="luxe-title text-3xl mb-6">My Orders</h1>
             {ordersLoading && !ordersLoaded && <div className="text-sm text-steel">Loading…</div>}
             {!ordersLoading && ordersLoaded && lookbookOrders.length === 0 && (
