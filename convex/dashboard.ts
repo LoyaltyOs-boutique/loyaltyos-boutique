@@ -85,7 +85,13 @@ type ActivityItem = {
   id: string;
   customerId: Id<"users">;
   customerName: string;
-  kind: "like" | "cart_add" | "lookbook_view" | "event_link_click" | "review";
+  // "order_placed" added by the Customer Orders feature (design spec
+  // 2026-11-15); "video_call_requested" added by the Video Consultations
+  // feature (design spec 2026-11-25); "wishlist_add" added by the Wishlist
+  // feature (design spec 2026-11-30) — the frontend maps each kind to a
+  // Recent Activity line. All three arrive via row.action on
+  // customer_activity_events, same as the other activity kinds.
+  kind: "like" | "cart_add" | "lookbook_view" | "event_link_click" | "order_placed" | "video_call_requested" | "wishlist_add" | "review";
   itemTitle?: string;
   createdAt: number;
 };

@@ -45,4 +45,25 @@ export const rateLimiter = new RateLimiter(components.rateLimiter, {
   // reviews (product + GMB + testimonial in one session) through without
   // friction.
   createReviewByUser: { kind: "token bucket", rate: 20, period: HOUR, capacity: 5 },
+
+  // placeOrderRequest — public, magic-link-gated customer order placement
+  // (orderRequests.ts). Keyed by the customer's own user_id. 5 orders / minute,
+  // capacity 5 lets a legitimate burst (a customer placing a couple of orders
+  // in quick succession) through while blocking automated oversell abuse.
+  // Design spec: docs/superpowers/specs/2026-11-15-customer-orders-design.md.
+  placeOrderByCustomer: { kind: "token bucket", rate: 5, period: MINUTE, capacity: 5 },
+
+  // requestVideoCall — public, magic-link-gated video-call request
+  // (videoCalls.ts). Keyed by the customer's own user_id. Same shape as
+  // placeOrderByCustomer directly above: 5 requests / minute, capacity 5.
+  // Design spec: docs/superpowers/specs/2026-11-25-video-consultations-design.md.
+  requestVideoCallByCustomer: { kind: "token bucket", rate: 5, period: MINUTE, capacity: 5 },
+
+  // addToWishlist / removeFromWishlist — public, magic-link-gated wishlist
+  // actions (wishlist.ts). Keyed by the customer's own user_id. Looser than
+  // placeOrderByCustomer/requestVideoCallByCustomer since tapping a wishlist
+  // button is a lighter-weight, more frequent action: 30 requests / minute,
+  // capacity 30.
+  // Design spec: docs/superpowers/specs/2026-11-30-wishlist-and-bag-remove-design.md.
+  wishlistByCustomer: { kind: "token bucket", rate: 30, period: MINUTE, capacity: 30 },
 });

@@ -169,6 +169,48 @@ export default defineSchema({
     instagram_link: v.optional(v.string()),
     size: v.optional(v.string()), // Gate 2 — e.g. "S", "M", "L", "Free Size"
     colour: v.optional(v.string()), // Gate 2 — e.g. "Ivory", "Blush"
+    // Design spec: docs/superpowers/specs/2026-11-15-customer-orders-design.md (D1)
+    // Amendment: docs/superpowers/specs/2026-11-24-sizes-availability-amendment.md
+    // How a piece is sized for customer ordering:
+    //   "sized" = merchant picks which of S/M/L/XL/XXL (`sizes`) the piece comes
+    //             in, size selector shown, CUSTOM allowed, individual sizes can
+    //             be flagged out of stock via `out_of_stock_sizes`
+    //   "free"  = "Free size" label, quantity only, no size selector, single
+    //             `out_of_stock` flag
+    //   "one"   = "One size" label, quantity only, no size selector, single
+    //             `out_of_stock` flag — differs from "free" only in label
+    //   unset   = legacy piece — treated as Free size everywhere (behaves as before)
+    // Optional so every existing row stays valid and unchanged.
+    size_mode: v.optional(v.union(v.literal("sized"), v.literal("free"), v.literal("one"))),
+    // "sized" pieces only — which sizes the piece is available in. At least
+    // one required when size_mode is "sized" (enforced in lookbooks.ts).
+    sizes: v.optional(
+      v.array(v.union(v.literal("S"), v.literal("M"), v.literal("L"), v.literal("XL"), v.literal("XXL"))),
+    ),
+    // "sized" pieces only — subset of `sizes` the merchant has marked out of
+    // stock. The customer sees these sizes but cannot order them.
+    out_of_stock_sizes: v.optional(
+      v.array(v.union(v.literal("S"), v.literal("M"), v.literal("L"), v.literal("XL"), v.literal("XXL"))),
+    ),
+    // "free"/"one" pieces only — single out-of-stock flag (no per-size choice
+    // since the customer never picks a size on these pieces).
+    out_of_stock: v.optional(v.boolean()),
+    // Amendment: docs/superpowers/specs/2026-11-25-custom-made-and-video-call-notice-amendment.md
+    // "sized" pieces only — when true, the piece also offers Custom size
+    // (measurements form) alongside (or instead of) its chosen S/M/L/XL/XXL.
+    // Never set on a "free" piece (enforced in lookbooks.ts).
+    custom_made: v.optional(v.boolean()),
+    // Stock no longer counted or decremented (2026-11-24 amendment) — field
+    // kept, unused, so every existing document stays valid.
+    stock: v.optional(
+      v.object({
+        M: v.optional(v.number()),
+        L: v.optional(v.number()),
+        XL: v.optional(v.number()),
+        XXL: v.optional(v.number()),
+        FREE: v.optional(v.number()),
+      }),
+    ),
     // Design spec: docs/superpowers/specs/2026-09-25-lookbook-delete-design.md
     // Soft-delete pair (decision 1) — set by deleteLookbook's cascade when the
     // parent lookbook is deleted; missing/false = active.
@@ -188,6 +230,167 @@ export default defineSchema({
       ),
     ),
   }).index("by_lookbook", ["lookbook_id"]),
+
+  /**
+   * Design spec: docs/superpowers/specs/2026-11-15-customer-orders-design.md (D4)
+   *
+   * order_requests — customer-placed orders from the magic-link lookbook, with
+   * chosen size, quantity and optional custom-size measurements. A NEW table,
+   * deliberately SEPARATE from `orders`: that table and all 9+ of its readers
+   * (points, revenue, AI purchase summary, platformStats) are not touched. No
+   * loyalty points are awarded for these orders yet (D6 — deferred to Razorpay).
+   *
+   * Prices are stored in PAISE (server reads them from catalogue_items, never
+   * trusts the browser — D9). payment_status is always "not_collected" until
+   * Razorpay exists (D10). Measurements are saved on the order only, never
+   * written back to the customer profile (D7).
+   */
+  order_requests: defineTable({
+    customer_id: v.id("users"),
+    items: v.array(
+      v.object({
+        catalogue_item_id: v.id("catalogue_items"),
+        title: v.string(), // snapshot of the piece title at order time
+        price_paise: v.number(), // PAISE — server-sourced from catalogue_items.price
+        // "NONE" = legacy piece (no size, stored as FREE going forward);
+        // "FREE" = free-size piece; "ONE" = one-size piece;
+        // S/M/L/XL/XXL = sized piece; "CUSTOM" = made-to-order.
+        // Amendment: docs/superpowers/specs/2026-11-24-sizes-availability-amendment.md
+        size: v.union(
+          v.literal("S"),
+          v.literal("M"),
+          v.literal("L"),
+          v.literal("XL"),
+          v.literal("XXL"),
+          v.literal("FREE"),
+          v.literal("ONE"),
+          v.literal("CUSTOM"),
+          v.literal("NONE"),
+        ),
+        qty: v.number(), // integer 1..10
+        // Present only for CUSTOM lines (D7/D8). unit records cm or in.
+        measurements: v.optional(
+          v.object({
+            unit: v.union(v.literal("cm"), v.literal("in")),
+            bust: v.number(),
+            waist: v.number(),
+            hip: v.number(),
+            shoulder: v.number(),
+            top_length: v.number(),
+            sleeve_length: v.optional(v.number()),
+            armhole: v.optional(v.number()),
+            bottom_length: v.optional(v.number()),
+            height: v.optional(v.number()),
+            notes: v.optional(v.string()),
+          }),
+        ),
+        // Design spec: docs/superpowers/specs/2026-12-01-alteration-tracking-design.md
+        // Present only for CUSTOM lines. Missing on an old CUSTOM line is read
+        // as "requested" (the automatic default) by the reading code, not
+        // backfilled. Optional so every existing row stays valid.
+        alteration_status: v.optional(
+          v.union(
+            v.literal("requested"),
+            v.literal("accepted"),
+            v.literal("in_process"),
+            v.literal("done"),
+          ),
+        ),
+        // Merchant's free-text remark for this alteration line (max 300
+        // chars, trimmed, enforced in orderRequests.ts). Shown to the
+        // customer as "Note from 85 Lansdowne".
+        alteration_note: v.optional(v.string()),
+        // epoch ms — Date.now() at the last status/remark update.
+        alteration_updated_at: v.optional(v.number()),
+        // Append-only log of status/remark changes, capped to the latest 20
+        // entries (enforced in orderRequests.ts) so the document stays small.
+        alteration_history: v.optional(
+          v.array(
+            v.object({
+              status: v.union(
+                v.literal("requested"),
+                v.literal("accepted"),
+                v.literal("in_process"),
+                v.literal("done"),
+              ),
+              note: v.optional(v.string()),
+              at: v.number(), // epoch ms
+            }),
+          ),
+        ),
+      }),
+    ),
+    subtotal_paise: v.number(), // PAISE — sum of price_paise * qty across lines
+    payment_preference: v.union(v.literal("online"), v.literal("offline")),
+    payment_status: v.literal("not_collected"), // always this until Razorpay (D10)
+    status: v.union(v.literal("placed"), v.literal("cancelled")),
+    cancelled_at: v.optional(v.number()), // epoch ms — set only when cancelled
+    created_at: v.number(), // epoch ms — Date.now() at placement
+    // Lowercased concatenation of customer name + mobile + all titles, used by
+    // the search_orders full-text index for the merchant Orders tab search (D11).
+    search_text: v.string(),
+  })
+    // Date-window read for the merchant Orders tab (newest first).
+    .index("by_created_at", ["created_at"])
+    // Per-customer history, same shape as points_ledger/activity "equality then
+    // range" convention.
+    .index("by_customer_created_at", ["customer_id", "created_at"])
+    // Full-text search over the stored search_text for the Orders tab search box.
+    .searchIndex("search_orders", { searchField: "search_text" }),
+
+  /**
+   * Design spec: docs/superpowers/specs/2026-11-25-video-consultations-design.md
+   *
+   * video_call_requests — a customer's request (from the magic-link lookbook)
+   * for a video call about one piece. Deliberately a NEW table, same shape
+   * convention as `order_requests` directly above (own customer_id/created_at/
+   * search_text, own by_created_at + by_customer_created_at indexes, own
+   * search index) — no existing table or reader is touched. `product_title`
+   * is a snapshot of the piece's title at request time, same reasoning as
+   * order_requests.items[].title. `status` starts "new"; the merchant's
+   * "Video call via WhatsApp" button flips it to "contacted" and sets
+   * contacted_at — there is no further status after that.
+   */
+  video_call_requests: defineTable({
+    customer_id: v.id("users"),
+    catalogue_item_id: v.id("catalogue_items"),
+    product_title: v.string(), // snapshot of the piece title at request time
+    status: v.union(v.literal("new"), v.literal("contacted")),
+    contacted_at: v.optional(v.number()), // epoch ms — set only when contacted
+    created_at: v.number(), // epoch ms — Date.now() at request time
+    // Lowercased concatenation of customer name + mobile + product title,
+    // same convention as order_requests.search_text.
+    search_text: v.string(),
+  })
+    // Date-window read for the merchant Video Consultations tab (newest first).
+    .index("by_created_at", ["created_at"])
+    // Per-customer history + 24h duplicate-request check, same "equality then
+    // range" convention as order_requests.by_customer_created_at.
+    .index("by_customer_created_at", ["customer_id", "created_at"])
+    // Full-text search over the stored search_text for the tab's search box.
+    .searchIndex("search_video_calls", { searchField: "search_text" }),
+
+  /**
+   * Design spec: docs/superpowers/specs/2026-11-30-wishlist-and-bag-remove-design.md
+   *
+   * wishlist_items — a customer's saved-for-later pieces from the magic-link
+   * lookbook, so the wishlist survives a reopened link on any device. A NEW
+   * table, same ownership convention as order_requests/video_call_requests
+   * (own customer_id, own indexes) — no existing table or reader is touched.
+   * One row per (customer, piece); addToWishlist/removeFromWishlist enforce
+   * no-duplicate and silent-no-op semantics in code, not in the schema.
+   */
+  wishlist_items: defineTable({
+    customer_id: v.id("users"),
+    catalogue_item_id: v.id("catalogue_items"),
+    created_at: v.number(), // epoch ms — Date.now() at save
+  })
+    // Per-customer, newest-first read for getMyWishlist — same "equality
+    // then range" convention as order_requests.by_customer_created_at.
+    .index("by_customer_created_at", ["customer_id", "created_at"])
+    // Exact (customer, piece) lookup for the duplicate check in
+    // addToWishlist and the delete target in removeFromWishlist.
+    .index("by_customer_item", ["customer_id", "catalogue_item_id"]),
 
   /** PRD §6 Table `orders` — POS/hybrid checkouts; atomic with points application. */
   orders: defineTable({
@@ -462,8 +665,23 @@ export default defineSchema({
       v.literal("like"),
       v.literal("lookbook_view"),
       v.literal("event_link_click"),
+      // Design spec: docs/superpowers/specs/2026-11-15-customer-orders-design.md (D12)
+      // Inserted by orderRequests.placeOrderRequest so Recent Activity, the
+      // weekly most-active scoring and the AI activity summary include orders.
+      // Not written by activity.ts trackActivity (that mutation is unchanged).
+      v.literal("order_placed"),
+      // Design spec: docs/superpowers/specs/2026-11-25-video-consultations-design.md
+      // Inserted by videoCalls.requestVideoCall, same reasoning as
+      // order_placed directly above — Recent Activity, the weekly
+      // most-active scoring and the AI activity summary include it with no
+      // further code change (neither reader filters by action type).
+      v.literal("video_call_requested"),
+      // Design spec: docs/superpowers/specs/2026-11-30-wishlist-and-bag-remove-design.md
+      // Inserted by wishlist.addToWishlist, same reasoning as
+      // video_call_requested directly above.
+      v.literal("wishlist_add"),
     ),
-    catalogue_item_id: v.optional(v.id("catalogue_items")), // cart_add / like
+    catalogue_item_id: v.optional(v.id("catalogue_items")), // cart_add / like / order_placed / video_call_requested / wishlist_add
     lookbook_id: v.optional(v.id("lookbooks")),              // lookbook_view
     event_id: v.optional(v.id("events")),                    // event_link_click
     created_at: v.number(), // epoch ms

@@ -18,6 +18,7 @@ import type * as events from "../events.js";
 import type * as http from "../http.js";
 import type * as lookbooks from "../lookbooks.js";
 import type * as notifications from "../notifications.js";
+import type * as orderRequests from "../orderRequests.js";
 import type * as orders from "../orders.js";
 import type * as platformStats from "../platformStats.js";
 import type * as rateLimits from "../rateLimits.js";
@@ -25,7 +26,9 @@ import type * as reviews from "../reviews.js";
 import type * as sessionLock from "../sessionLock.js";
 import type * as settings from "../settings.js";
 import type * as templates from "../templates.js";
+import type * as videoCalls from "../videoCalls.js";
 import type * as whatsapp from "../whatsapp.js";
+import type * as wishlist from "../wishlist.js";
 
 import type {
   ApiFromModules,
@@ -44,6 +47,7 @@ declare const fullApi: ApiFromModules<{
   http: typeof http;
   lookbooks: typeof lookbooks;
   notifications: typeof notifications;
+  orderRequests: typeof orderRequests;
   orders: typeof orders;
   platformStats: typeof platformStats;
   rateLimits: typeof rateLimits;
@@ -51,7 +55,9 @@ declare const fullApi: ApiFromModules<{
   sessionLock: typeof sessionLock;
   settings: typeof settings;
   templates: typeof templates;
+  videoCalls: typeof videoCalls;
   whatsapp: typeof whatsapp;
+  wishlist: typeof wishlist;
 }>;
 
 /**

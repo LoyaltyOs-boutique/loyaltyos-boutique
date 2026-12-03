@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { getData, subscribe, allCatalogue, addCatalogueItem, updateCatalogueItem, removeCatalogueItem, getLookbooksForSelector, uploadPdfLookbook, createLookbook, getLookbookById, uploadTemplateMedia, hydrateCatalogue, deleteLookbook, friendlyError } from '../../lib/db.js';
 import { classifyFile, addEntries, moveEntry, removeEntry, fromPiece, validateList } from '../../lib/mediaList.js';
 import { BRAND } from '../../data/seed.js';
-import { inr } from '../../lib/util.js';
+import { inr, cls } from '../../lib/util.js';
 import { SectionTitle, Empty, Modal } from '../../components/ui.jsx';
 import { ProductGallery } from '../../components/ProductGallery.jsx';
 
@@ -69,6 +69,13 @@ export default function Catalogue() {
   useEffect(() => { hydrateCatalogue(); }, []);
 
   const [manual, setManual] = useState({ title: '', price: '', image_url: '', instagram_link: '' });
+  // Amendment: docs/superpowers/specs/2026-11-24-sizes-availability-amendment.md
+  // Amendment: docs/superpowers/specs/2026-11-25-custom-made-and-video-call-notice-amendment.md —
+  // Manual Entry size type: two independent toggles — Sizes (S/M/L/XL/XXL) and
+  // Custom made, either or both on. Free size is implied when both are off.
+  const [manualSizesOn, setManualSizesOn] = useState(false);
+  const [manualCustomMadeOn, setManualCustomMadeOn] = useState(false);
+  const [manualSizes, setManualSizes] = useState([]); // Sizes only
   // Manual Entry — drag-drop media upload (mirrors Templates.jsx's MediaCard
   // onMediaFile pattern), auto-fills manual.image_url on success.
   const [mediaUploading, setMediaUploading] = useState(false);
@@ -87,6 +94,21 @@ export default function Catalogue() {
   const [editMediaUploading, setEditMediaUploading] = useState(false);
   const [editImageUrl, setEditImageUrl] = useState('');
   const editMediaRef = useRef(null);
+  // Amendment: docs/superpowers/specs/2026-11-24-sizes-availability-amendment.md
+  // Amendment: docs/superpowers/specs/2026-11-25-custom-made-and-video-call-notice-amendment.md —
+  // Edit stock modal: which piece.id is open, two independent toggles (Sizes,
+  // Custom made — Free size is implied when both are off), its available
+  // sizes + out-of-stock sizes (Sizes) or single out-of-stock flag (Free size),
+  // a saving flag with a ref guard against a double Save click, and an error line.
+  const [stockPieceId, setStockPieceId] = useState(null);
+  const [stockSizesOn, setStockSizesOn] = useState(false);
+  const [stockCustomMadeOn, setStockCustomMadeOn] = useState(false);
+  const [stockSizes, setStockSizes] = useState([]); // Sizes only
+  const [stockOutOfStockSizes, setStockOutOfStockSizes] = useState([]); // Sizes only
+  const [stockOutOfStock, setStockOutOfStock] = useState(false); // Free size only
+  const [stockSaving, setStockSaving] = useState(false);
+  const stockSavingRef = useRef(false);
+  const [stockErr, setStockErr] = useState('');
   // Step C — Manual Entry "Add to" target: 'all' = Current catalogue (no lookbook_id),
   // '__new__' = create a new designer lookbook (name from newLookbookName), else an existing lookbook _id.
   const [addTo, setAddTo] = useState('all');
@@ -263,8 +285,107 @@ export default function Catalogue() {
     };
     const editingItem = items.find((i) => i.id === editPieceId);
 
+  // Amendment: docs/superpowers/specs/2026-11-24-sizes-availability-amendment.md —
+  // canonical display/toggle order for the five sizes.
+  const SIZE_ORDER = ['S', 'M', 'L', 'XL', 'XXL'];
+
+  // One short summary for a merchant card: "Free size" (+ " · Out of stock"
+  // when the whole piece is out), "Sizes: S · M · L" (+ " · Custom made" when
+  // also custom made) (+ " · Out of stock: XL" when some of those sizes are
+  // out), or "Custom made" alone for a Custom-made-only piece (no sizes).
+  const stockLine = (piece) => {
+    const mode = piece.size_mode;
+    if (!mode) return '';
+    if (mode === 'sized') {
+      const sizes = SIZE_ORDER.filter((s) => (piece.sizes || []).includes(s));
+      if (sizes.length === 0 && piece.custom_made) return 'Custom made';
+      const oos = SIZE_ORDER.filter((s) => (piece.out_of_stock_sizes || []).includes(s));
+      let line = `Sizes: ${sizes.join(' · ')}`;
+      if (piece.custom_made) line += ' · Custom made';
+      if (oos.length) line += ` · Out of stock: ${oos.join(' · ')}`;
+      return line;
+    }
+    return piece.out_of_stock ? 'Free size · Out of stock' : 'Free size';
+  };
+
+  const openEditStock = (piece) => {
+    setStockPieceId(piece.id);
+    const mode = piece.size_mode || 'free';
+    const sized = mode === 'sized';
+    setStockSizesOn(sized && (piece.sizes || []).length > 0);
+    setStockCustomMadeOn(sized && !!piece.custom_made);
+    setStockSizes(sized ? (piece.sizes || []) : []);
+    setStockOutOfStockSizes(sized ? (piece.out_of_stock_sizes || []) : []);
+    setStockOutOfStock(!sized ? !!piece.out_of_stock : false);
+    setStockErr('');
+    setStockSaving(false);
+    stockSavingRef.current = false;
+  };
+  const closeEditStock = () => {
+    setStockPieceId(null);
+    setStockErr('');
+    setStockSaving(false);
+    stockSavingRef.current = false;
+  };
+  // Unselecting an available size also drops it from the out-of-stock set.
+  const toggleStockSize = (sz) => {
+    setStockSizes((cur) => {
+      const next = cur.includes(sz) ? cur.filter((s) => s !== sz) : [...cur, sz];
+      setStockOutOfStockSizes((oos) => oos.filter((s) => next.includes(s)));
+      return next;
+    });
+  };
+  const toggleStockOutOfStockSize = (sz) => {
+    setStockOutOfStockSizes((cur) => (cur.includes(sz) ? cur.filter((s) => s !== sz) : [...cur, sz]));
+  };
+  const saveEditStock = async () => {
+    if (stockSavingRef.current) return; // guard a second Save click
+    if (stockSizesOn && stockSizes.length < 1 && !stockCustomMadeOn) {
+      setStockErr('Choose at least one size, or turn on Custom made.');
+      return;
+    }
+    stockSavingRef.current = true;
+    setStockSaving(true);
+    setStockErr('');
+    try {
+      const patch = (!stockSizesOn && !stockCustomMadeOn)
+        ? { size_mode: 'free', out_of_stock: stockOutOfStock }
+        : {
+            size_mode: 'sized',
+            sizes: stockSizesOn ? stockSizes : [],
+            out_of_stock_sizes: stockSizesOn ? stockOutOfStockSizes : [],
+            custom_made: stockCustomMadeOn,
+          };
+      await updateCatalogueItem(stockPieceId, patch);
+      closeEditStock();
+    } catch (err) {
+      setStockErr(friendlyError(err));
+    } finally {
+      stockSavingRef.current = false;
+      setStockSaving(false);
+    }
+  };
+  const stockPiece = items.find((i) => i.id === stockPieceId);
+
   const addManual = async () => {
     if (!manual.title || !manual.price) return;
+    // Amendment: docs/superpowers/specs/2026-11-24-sizes-availability-amendment.md
+    // Amendment: docs/superpowers/specs/2026-11-25-custom-made-and-video-call-notice-amendment.md —
+    // size_mode is always sent; Sizes additionally needs at least one size
+    // unless Custom made is also on.
+    let sizeExtra = { size_mode: 'free' };
+    if (manualSizesOn || manualCustomMadeOn) {
+      if (manualSizesOn && manualSizes.length < 1 && !manualCustomMadeOn) {
+        setMediaMsg('Choose at least one size, or turn on Custom made.');
+        return;
+      }
+      sizeExtra = {
+        size_mode: 'sized',
+        sizes: manualSizesOn ? manualSizes : [],
+        out_of_stock_sizes: [],
+        custom_made: manualCustomMadeOn,
+      };
+    }
     // Design spec: docs/superpowers/specs/2026-09-25-product-gallery-design.md —
     // a typed Image URL that was never explicitly "Add"-ed still joins the gallery here.
     let galleryList = manualMedia;
@@ -293,8 +414,8 @@ export default function Catalogue() {
     // A non-empty gallery sends media (+ its own cover); an empty gallery keeps
     // today's single-image_url behaviour exactly, including an empty image_url.
     const payload = galleryList.length > 0
-      ? { title: manual.title, price: manual.price, instagram_link: manual.instagram_link, source: 'manual', media: galleryList, image_url: galleryList[0].url, ...(lookbook_id ? { lookbook_id } : {}) }
-      : { ...manual, source: 'manual', ...(lookbook_id ? { lookbook_id } : {}) };
+      ? { title: manual.title, price: manual.price, instagram_link: manual.instagram_link, source: 'manual', media: galleryList, image_url: galleryList[0].url, ...(lookbook_id ? { lookbook_id } : {}), ...sizeExtra }
+      : { ...manual, source: 'manual', ...(lookbook_id ? { lookbook_id } : {}), ...sizeExtra };
     const res = addCatalogueItem(payload);
     // Missing-session case: surface the error (via the Manual-entry mediaMsg line)
     // and do NOT clear the form / show success — the item was never saved.
@@ -303,6 +424,10 @@ export default function Catalogue() {
     setManualMedia([]);
     setAddTo('all');
     setNewLookbookName('');
+    // Amendment 2026-11-24 — reset the size type to the default after a save.
+    setManualSizesOn(false);
+    setManualCustomMadeOn(false);
+    setManualSizes([]);
   };
   // Shared drag-drop upload loop, mirrors Templates.jsx MediaCard's
   // onMediaFile (try/catch/finally, uploading/msg state). Design spec:
@@ -530,6 +655,32 @@ export default function Catalogue() {
             <MediaEditor list={manualMedia} onChange={setManualMedia} />
             <div><label className="label">Instagram link (optional)</label><input className="input" value={manual.instagram_link} onChange={(e) => setManual({ ...manual, instagram_link: e.target.value })} /></div>
             <div>
+              <label className="label">Size type</label>
+              <div className="flex gap-2 flex-wrap">
+                <button type="button" onClick={() => { setManualSizesOn(false); setManualCustomMadeOn(false); }} className={cls('px-3 py-1.5 border text-[11px] tracking-wide2 uppercase transition-colors', !manualSizesOn && !manualCustomMadeOn ? 'border-gold bg-gold-soft/40 text-ink' : 'border-line text-steel hover:border-gold')}>
+                  Free size
+                </button>
+                <button type="button" onClick={() => setManualSizesOn((v) => !v)} className={cls('px-3 py-1.5 border text-[11px] tracking-wide2 uppercase transition-colors', manualSizesOn ? 'border-gold bg-gold-soft/40 text-ink' : 'border-line text-steel hover:border-gold')}>
+                  Sizes
+                </button>
+                <button type="button" onClick={() => setManualCustomMadeOn((v) => !v)} className={cls('px-3 py-1.5 border text-[11px] tracking-wide2 uppercase transition-colors', manualCustomMadeOn ? 'border-gold bg-gold-soft/40 text-ink' : 'border-line text-steel hover:border-gold')}>
+                  Custom made
+                </button>
+              </div>
+            </div>
+            {manualSizesOn && (
+              <div>
+                <label className="label">Sizes</label>
+                <div className="flex gap-2 flex-wrap">
+                  {SIZE_ORDER.map((sz) => (
+                    <button key={sz} type="button" onClick={() => setManualSizes((cur) => (cur.includes(sz) ? cur.filter((s) => s !== sz) : [...cur, sz]))} className={cls('px-3 py-1.5 border text-[11px] tracking-wide2 uppercase transition-colors', manualSizes.includes(sz) ? 'btn-ink' : 'border-line text-steel hover:border-gold')}>
+                      {sz}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+            <div>
               <label className="label">Add to</label>
               <select className="input" value={addTo} onChange={(e) => setAddTo(e.target.value)}>
                 <option value="all">Current catalogue</option>
@@ -642,8 +793,12 @@ export default function Catalogue() {
                       <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 11.5v7A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5v-7" /><path d="M14.5 9 21 2.5" /><path d="M15.5 2.5H21V8" /></svg>
                     </a>
                   </div>
+                  {stockLine(i) && <div className="text-xs text-steel mt-2">{stockLine(i)}</div>}
                   {i.convexId && (
                     <button onClick={() => openEditPhotos(i)} className="btn-ghost w-full mt-3">Edit photos</button>
+                  )}
+                  {i.convexId && (
+                    <button onClick={() => openEditStock(i)} className="btn-ghost w-full mt-3">Edit stock</button>
                   )}
                   <div className="flex items-center gap-2 mt-2">
                     <button onClick={() => alert('Coming soon')} className="btn-ink !py-1 !px-2 text-[9px] flex-1">
@@ -700,6 +855,67 @@ export default function Catalogue() {
             <div className="flex items-center gap-2">
               <button onClick={saveEditPhotos} disabled={editSaving || editMediaUploading} className="btn-ink flex-1">{editSaving ? 'Saving…' : 'Save'}</button>
               <button onClick={closeEditPhotos} disabled={editSaving} className="btn-ghost flex-1">Cancel</button>
+            </div>
+          </div>
+        </Modal>
+      )}
+      {stockPieceId && stockPiece && (
+        <Modal open onClose={closeEditStock} title={`Edit stock — ${stockPiece.title}`}>
+          <div className="space-y-3">
+            <div>
+              <label className="label">Size type</label>
+              <div className="flex gap-2 flex-wrap">
+                <button type="button" onClick={() => { setStockSizesOn(false); setStockCustomMadeOn(false); }} className={cls('px-3 py-1.5 border text-[11px] tracking-wide2 uppercase transition-colors', !stockSizesOn && !stockCustomMadeOn ? 'border-gold bg-gold-soft/40 text-ink' : 'border-line text-steel hover:border-gold')}>
+                  Free size
+                </button>
+                <button type="button" onClick={() => setStockSizesOn((v) => !v)} className={cls('px-3 py-1.5 border text-[11px] tracking-wide2 uppercase transition-colors', stockSizesOn ? 'border-gold bg-gold-soft/40 text-ink' : 'border-line text-steel hover:border-gold')}>
+                  Sizes
+                </button>
+                <button type="button" onClick={() => setStockCustomMadeOn((v) => !v)} className={cls('px-3 py-1.5 border text-[11px] tracking-wide2 uppercase transition-colors', stockCustomMadeOn ? 'border-gold bg-gold-soft/40 text-ink' : 'border-line text-steel hover:border-gold')}>
+                  Custom made
+                </button>
+              </div>
+            </div>
+            {stockSizesOn && (
+              <>
+                <div>
+                  <label className="label">Available sizes</label>
+                  <div className="flex gap-2 flex-wrap">
+                    {SIZE_ORDER.map((sz) => (
+                      <button key={sz} type="button" onClick={() => toggleStockSize(sz)} className={cls('px-3 py-1.5 border text-[11px] tracking-wide2 uppercase transition-colors', stockSizes.includes(sz) ? 'btn-ink' : 'border-line text-steel hover:border-gold')}>
+                        {sz}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                {stockSizes.length > 0 && (
+                  <div>
+                    <label className="label">Out of stock</label>
+                    <div className="flex gap-2 flex-wrap">
+                      {SIZE_ORDER.filter((sz) => stockSizes.includes(sz)).map((sz) => (
+                        <button key={sz} type="button" onClick={() => toggleStockOutOfStockSize(sz)} className={cls('px-3 py-1.5 border text-[11px] tracking-wide2 uppercase transition-colors', stockOutOfStockSizes.includes(sz) ? 'btn-ink' : 'border-line text-steel hover:border-gold')}>
+                          {sz}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+            {!stockSizesOn && !stockCustomMadeOn && (
+              <div>
+                <label className="label">Out of stock</label>
+                <div className="flex gap-2 flex-wrap">
+                  <button type="button" onClick={() => setStockOutOfStock((v) => !v)} className={cls('px-3 py-1.5 border text-[11px] tracking-wide2 uppercase transition-colors', stockOutOfStock ? 'btn-ink' : 'border-line text-steel hover:border-gold')}>
+                    {stockOutOfStock ? 'Out of stock' : 'In stock'}
+                  </button>
+                </div>
+              </div>
+            )}
+            {stockErr && <div className="text-xs text-gold mt-2">{stockErr}</div>}
+            <div className="flex items-center gap-2">
+              <button onClick={saveEditStock} disabled={stockSaving} className="btn-ink flex-1">{stockSaving ? 'Saving…' : 'Save'}</button>
+              <button onClick={closeEditStock} disabled={stockSaving} className="btn-ghost flex-1">Cancel</button>
             </div>
           </div>
         </Modal>

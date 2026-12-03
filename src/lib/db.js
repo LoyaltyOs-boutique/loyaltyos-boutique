@@ -941,6 +941,122 @@ export function awardPoints(customer_id, delta, reason_type, note) {
 }
 
 /**
+ * Build Step 4 — three merchant bridges over convex/orderRequests.ts. Same
+ * PROPAGATE-real-errors pattern as recordMessageAction/awardPoints above:
+ * reject "Not logged in" with no session so the caller can show the real text
+ * through friendlyError. The merchant functions take the session as top-level
+ * userId/token args, so the merchantSessionArgs() result is spread straight in.
+ */
+export function fetchOrderRequestsByDate({ fromMs, toMs, cursor, numItems }) {
+  const client = getConvex();
+  const session = merchantSessionArgs();
+  if (!client) return Promise.reject(new Error('Offline — Convex is not connected.'));
+  if (!session) return Promise.reject(new Error('Not logged in — please sign in again.'));
+  return client.query(api.orderRequests.getOrderRequestsByDate, {
+    fromMs,
+    toMs,
+    paginationOpts: { numItems, cursor: cursor ?? null },
+    ...session,
+  });
+}
+
+export function searchOrderRequestsRemote(query) {
+  const client = getConvex();
+  const session = merchantSessionArgs();
+  if (!client) return Promise.reject(new Error('Offline — Convex is not connected.'));
+  if (!session) return Promise.reject(new Error('Not logged in — please sign in again.'));
+  return client.query(api.orderRequests.searchOrderRequests, { query, ...session });
+}
+
+export function cancelOrderRequestRemote(orderId) {
+  const client = getConvex();
+  const session = merchantSessionArgs();
+  if (!client) return Promise.reject(new Error('Offline — Convex is not connected.'));
+  if (!session) return Promise.reject(new Error('Not logged in — please sign in again.'));
+  return client.mutation(api.orderRequests.cancelOrderRequest, { orderId, ...session });
+}
+
+/**
+ * Design spec: docs/superpowers/specs/2026-12-01-alteration-tracking-design.md
+ * Shared label map for the 4 alteration statuses — used by the merchant
+ * Orders page and the customer My Orders view so the wording stays in sync.
+ */
+export const ALTERATION_STATUS_LABELS = {
+  requested: 'Requested',
+  accepted: 'Accepted',
+  in_process: 'In process',
+  done: 'Done',
+};
+
+/**
+ * Design spec: docs/superpowers/specs/2026-12-01-alteration-tracking-design.md
+ * MERCHANT-ONLY. Updates the alteration status/remark of one CUSTOM line
+ * inside an order (lineIndex into that order's items array). Same
+ * PROPAGATE-real-errors shape as cancelOrderRequestRemote directly above —
+ * returns the backend { ok, error } result, rejects on no session/offline.
+ */
+export function updateAlterationStatusRemote({ orderId, lineIndex, status, note }) {
+  const client = getConvex();
+  const session = merchantSessionArgs();
+  if (!client) return Promise.reject(new Error('Offline — Convex is not connected.'));
+  if (!session) return Promise.reject(new Error('Not logged in — please sign in again.'));
+  return client.mutation(api.orderRequests.updateAlterationStatus, { orderId, lineIndex, status, note, ...session });
+}
+
+/**
+ * Design spec: docs/superpowers/specs/2026-12-01-alteration-tracking-design.md
+ * Fetch this customer's latest 50 orders, newest first (async). Magic-link
+ * gated, same session shape as placeOrderRemote above. Resolves to [] on any
+ * failure (no client, no session, or a thrown query) — this is a passive
+ * display read, never something the customer needs an error for (same
+ * posture as fetchMyWishlist).
+ */
+export function fetchMyOrdersRemote() {
+  const client = getConvex();
+  const session = getCustomerSession();
+  if (!client || !session) return Promise.resolve([]);
+  return client.query(api.orderRequests.getMyOrderRequests, {
+    id: session.id,
+    token: session.token,
+  }).catch(() => []);
+}
+
+/**
+ * Design spec: docs/superpowers/specs/2026-11-25-video-consultations-design.md
+ * Three merchant bridges over convex/videoCalls.ts, written exactly like the
+ * matching order-requests bridges directly above (same session handling,
+ * same error style).
+ */
+export function fetchVideoCallRequestsByDate({ fromMs, toMs, cursor, numItems }) {
+  const client = getConvex();
+  const session = merchantSessionArgs();
+  if (!client) return Promise.reject(new Error('Offline — Convex is not connected.'));
+  if (!session) return Promise.reject(new Error('Not logged in — please sign in again.'));
+  return client.query(api.videoCalls.getVideoCallRequestsByDate, {
+    fromMs,
+    toMs,
+    paginationOpts: { numItems, cursor: cursor ?? null },
+    ...session,
+  });
+}
+
+export function searchVideoCallRequestsRemote(query) {
+  const client = getConvex();
+  const session = merchantSessionArgs();
+  if (!client) return Promise.reject(new Error('Offline — Convex is not connected.'));
+  if (!session) return Promise.reject(new Error('Not logged in — please sign in again.'));
+  return client.query(api.videoCalls.searchVideoCallRequests, { query, ...session });
+}
+
+export function markVideoCallContactedRemote(requestId) {
+  const client = getConvex();
+  const session = merchantSessionArgs();
+  if (!client) return Promise.reject(new Error('Offline — Convex is not connected.'));
+  if (!session) return Promise.reject(new Error('Not logged in — please sign in again.'));
+  return client.mutation(api.videoCalls.markVideoCallContacted, { requestId, ...session });
+}
+
+/**
  * Activity Ledger fix (2026-09-02) — getPointsHistory bridge + hydrate.
  *
  * Root cause: convex/customers.ts's awardPoints mutation writes every manual
@@ -1422,7 +1538,7 @@ export function deleteLookbook(id) {
 }
 
 /** Add catalogue item with optimistic update + Convex write-through (Step 6.2). */
-export function addCatalogueItem({ title, price, image_url, instagram_link, source, lookbook_id, media }) {
+export function addCatalogueItem({ title, price, image_url, instagram_link, source, lookbook_id, media, size_mode, sizes, out_of_stock_sizes, out_of_stock, custom_made }) {
   // Design spec: docs/superpowers/specs/2026-09-25-product-gallery-design.md —
   // when a gallery is provided, the cover mirrors media[0].url, same as the backend.
   if (Array.isArray(media) && media.length > 0) image_url = media[0].url;
@@ -1451,6 +1567,13 @@ export function addCatalogueItem({ title, price, image_url, instagram_link, sour
     likedBy: [], // per-customer like toggle state (bug fix — see likeItem())
     lookbook_id,
     media, // Design spec: docs/superpowers/specs/2026-09-25-product-gallery-design.md
+    // Amendment: docs/superpowers/specs/2026-11-24-sizes-availability-amendment.md
+    // Amendment: docs/superpowers/specs/2026-11-25-custom-made-and-video-call-notice-amendment.md
+    size_mode,
+    sizes,
+    out_of_stock_sizes,
+    out_of_stock,
+    custom_made,
   };
   state.catalogueItems.unshift(item);
   pushEvent('owner', 'catalogue', `New lookbook item added · ${title} (₹${item.price})`);
@@ -1473,6 +1596,14 @@ export function addCatalogueItem({ title, price, image_url, instagram_link, sour
       image_url: image_url || '',
       instagram_link: instagram_link || undefined,
       ...(media ? { media } : {}), // Design spec: docs/superpowers/specs/2026-09-25-product-gallery-design.md
+      // Amendment: docs/superpowers/specs/2026-11-24-sizes-availability-amendment.md —
+      // always send size_mode; the backend ignores size fields without it.
+      ...(size_mode ? { size_mode } : {}),
+      ...(sizes ? { sizes } : {}),
+      ...(out_of_stock_sizes ? { out_of_stock_sizes } : {}),
+      ...(out_of_stock !== undefined ? { out_of_stock } : {}),
+      // Amendment: docs/superpowers/specs/2026-11-25-custom-made-and-video-call-notice-amendment.md
+      ...(custom_made !== undefined ? { custom_made } : {}),
       ...addSession,
     }).then((cvxId) => {
       // Stamp the real ID so subsequent deletes/updates target Convex
@@ -1480,7 +1611,10 @@ export function addCatalogueItem({ title, price, image_url, instagram_link, sour
       if (idx >= 0) {
         state.catalogueItems[idx].convexId = cvxId;
         state.catalogueItems[idx].id = cvxId; // Swap local ID for Convex ID
-        persist();
+        // Notify subscribers too, not persist alone: the merchant's per-piece
+        // Edit buttons key off the real Convex id, so a fresh add must re-render
+        // right away rather than waiting for a reload.
+        emit();
       }
     }).catch(() => { /* offline — keep local */ });
   }
@@ -1512,6 +1646,27 @@ export function updateCatalogueItem(id, patch) {
         state.catalogueItems[idx].image_url = p.media[0].url;
       } else if (p.image_url !== undefined) {
         state.catalogueItems[idx].image_url = p.image_url;
+      }
+      // Amendment: docs/superpowers/specs/2026-11-24-sizes-availability-amendment.md —
+      // mirror the saved size availability onto the local item, same as above.
+      // Amendment: docs/superpowers/specs/2026-11-25-custom-made-and-video-call-notice-amendment.md —
+      // the merchant UI always sends size_mode together with a complete set of
+      // size fields for the new mode (Catalogue.jsx), so when size_mode is sent
+      // the other four fields are replaced wholesale from the patch (including
+      // `undefined`) rather than merged one-by-one — otherwise a field left
+      // over from the OLD mode (e.g. sizes after switching to Free size) would
+      // stay stale in local state until the next hydrate.
+      if (p.size_mode !== undefined) {
+        state.catalogueItems[idx].size_mode = p.size_mode;
+        state.catalogueItems[idx].sizes = p.sizes;
+        state.catalogueItems[idx].out_of_stock_sizes = p.out_of_stock_sizes;
+        state.catalogueItems[idx].out_of_stock = p.out_of_stock;
+        state.catalogueItems[idx].custom_made = p.custom_made;
+      } else {
+        if (p.sizes !== undefined) state.catalogueItems[idx].sizes = p.sizes;
+        if (p.out_of_stock_sizes !== undefined) state.catalogueItems[idx].out_of_stock_sizes = p.out_of_stock_sizes;
+        if (p.out_of_stock !== undefined) state.catalogueItems[idx].out_of_stock = p.out_of_stock;
+        if (p.custom_made !== undefined) state.catalogueItems[idx].custom_made = p.custom_made;
       }
       emit();
     }
@@ -1588,6 +1743,13 @@ export function hydrateCatalogue(force) {
             likedBy: [], // per-customer like toggle state (bug fix — see likeItem())
             lookbook_id: lb._id,
             media: i.media, // Design spec: docs/superpowers/specs/2026-09-25-product-gallery-design.md
+            // Amendment: docs/superpowers/specs/2026-11-24-sizes-availability-amendment.md
+            // Amendment: docs/superpowers/specs/2026-11-25-custom-made-and-video-call-notice-amendment.md
+            size_mode: i.size_mode,
+            sizes: i.sizes,
+            out_of_stock_sizes: i.out_of_stock_sizes,
+            out_of_stock: i.out_of_stock,
+            custom_made: i.custom_made,
           })));
         }
       }
@@ -1823,6 +1985,131 @@ export function checkout({ userId, items, pointsApplied, paymentMethod }) {
   }
 
   return order;
+}
+
+/**
+ * Send a real customer purchase to Convex (async). Magic-link gated, NOT a
+ * merchant call — the customer's own browser carries only the 180-day magic
+ * link, read the same way hydrateCustomerCatalogue's caller reads it (the
+ * saved customer session's id + token). Mirrors the backend request mutation:
+ * sends id, token, items and the payment choice only, and NEVER a price — the
+ * server sources every price from the database (D9).
+ * Design spec: docs/superpowers/specs/2026-11-15-customer-orders-design.md.
+ *
+ * `lines` are the bag lines built on Lookbook.jsx; each carries the piece's
+ * Convex id, chosen size, qty and (for CUSTOM only) measurements. Returns the
+ * server result shape unchanged, or a friendly failure for the no-session and
+ * network-failure cases.
+ */
+export function placeOrderRemote({ lines, paymentPreference }) {
+  const client = getConvex();
+  const session = getCustomerSession();
+  if (!client || !session) {
+    return Promise.resolve({ ok: false, error: 'Please reopen your link from WhatsApp.' });
+  }
+  const items = lines.map((l) => ({
+    catalogue_item_id: l.convexId,
+    size: l.size,
+    qty: l.qty,
+    ...(l.size === 'CUSTOM' && l.measurements ? { measurements: l.measurements } : {}),
+  }));
+  return client.mutation(api.orderRequests.placeOrderRequest, {
+    id: session.id,
+    token: session.token,
+    items,
+    payment_preference: paymentPreference,
+  }).catch((err) => ({ ok: false, error: friendlyError(err) }));
+}
+
+/**
+ * Design spec: docs/superpowers/specs/2026-11-25-video-consultations-design.md
+ * Send a real customer video-call request to Convex (async). Magic-link
+ * gated, NOT a merchant call — same session shape as placeOrderRemote
+ * directly above (the saved customer session's id + token).
+ */
+export function requestVideoCallRemote(catalogueItemId) {
+  const client = getConvex();
+  const session = getCustomerSession();
+  if (!client || !session) {
+    return Promise.resolve({ ok: false, error: 'Please reopen your link from WhatsApp.' });
+  }
+  return client.mutation(api.videoCalls.requestVideoCall, {
+    id: session.id,
+    token: session.token,
+    catalogue_item_id: catalogueItemId,
+  }).catch((err) => ({ ok: false, error: friendlyError(err) }));
+}
+
+/**
+ * Amendment: docs/superpowers/specs/2026-11-25-custom-made-and-video-call-notice-amendment.md
+ * Fetch the catalogue_item_ids this customer requested a video call for in
+ * the last 24 hours (async). Magic-link gated, same session shape as
+ * requestVideoCallRemote directly above. Resolves to [] on any failure (no
+ * client, no session, or a thrown query) — this is a passive display check,
+ * never something the customer needs an error for.
+ */
+export function fetchMyRecentVideoCallRequests() {
+  const client = getConvex();
+  const session = getCustomerSession();
+  if (!client || !session) return Promise.resolve([]);
+  return client.query(api.videoCalls.getMyRecentVideoCallRequests, {
+    id: session.id,
+    token: session.token,
+  }).catch(() => []);
+}
+
+/**
+ * Design spec: docs/superpowers/specs/2026-11-30-wishlist-and-bag-remove-design.md
+ * Save a piece to the customer's wishlist (async). Magic-link gated, same
+ * session shape as requestVideoCallRemote above.
+ */
+export function addToWishlistRemote(catalogueItemId) {
+  const client = getConvex();
+  const session = getCustomerSession();
+  if (!client || !session) {
+    return Promise.resolve({ ok: false, error: 'Please reopen your link from WhatsApp.' });
+  }
+  return client.mutation(api.wishlist.addToWishlist, {
+    id: session.id,
+    token: session.token,
+    catalogue_item_id: catalogueItemId,
+  }).catch((err) => ({ ok: false, error: friendlyError(err) }));
+}
+
+/**
+ * Design spec: docs/superpowers/specs/2026-11-30-wishlist-and-bag-remove-design.md
+ * Remove a piece from the customer's wishlist (async). Magic-link gated,
+ * same session shape as addToWishlistRemote directly above.
+ */
+export function removeFromWishlistRemote(catalogueItemId) {
+  const client = getConvex();
+  const session = getCustomerSession();
+  if (!client || !session) {
+    return Promise.resolve({ ok: false, error: 'Please reopen your link from WhatsApp.' });
+  }
+  return client.mutation(api.wishlist.removeFromWishlist, {
+    id: session.id,
+    token: session.token,
+    catalogue_item_id: catalogueItemId,
+  }).catch((err) => ({ ok: false, error: friendlyError(err) }));
+}
+
+/**
+ * Design spec: docs/superpowers/specs/2026-11-30-wishlist-and-bag-remove-design.md
+ * Fetch this customer's saved catalogue_item_ids, newest first (async).
+ * Magic-link gated, same session shape as addToWishlistRemote above.
+ * Resolves to [] on any failure (no client, no session, or a thrown query) —
+ * this is a passive display read, never something the customer needs an
+ * error for.
+ */
+export function fetchMyWishlist() {
+  const client = getConvex();
+  const session = getCustomerSession();
+  if (!client || !session) return Promise.resolve([]);
+  return client.query(api.wishlist.getMyWishlist, {
+    id: session.id,
+    token: session.token,
+  }).catch(() => []);
 }
 
 /** Get all orders (async). MERCHANT-ONLY (Merchant Session Lock). */
@@ -2342,12 +2629,20 @@ let recentActivityHydrating = false;
 // signal the current icon set has), lookbook_view -> catalogue (a lookbook
 // IS the catalogue experience), event_link_click -> campaign (an event link
 // click is a response to a merchant-sent campaign/message).
+// video_call_requested (design spec 2026-11-25) -> purchase, same bucket as
+// order_placed/cart_add directly above — all three are piece-tied customer
+// interest signals and this icon set has no dedicated "consultation" key.
+// wishlist_add (design spec 2026-11-30) -> purchase, same reasoning again —
+// a wishlist save is another piece-tied customer interest signal.
 const ACTIVITY_KIND_TO_LOCAL_TYPE = {
   like: 'like',
   review: 'review',
   cart_add: 'purchase',
   lookbook_view: 'catalogue',
   event_link_click: 'campaign',
+  order_placed: 'purchase',
+  video_call_requested: 'purchase',
+  wishlist_add: 'purchase',
 };
 
 // Short plain-English text per activity kind — omits the item name whenever
@@ -2358,6 +2653,9 @@ function activityItemText(kind, itemTitle) {
   if (kind === 'cart_add') return itemTitle ? `Added ${itemTitle} to cart` : 'Added an item to cart';
   if (kind === 'lookbook_view') return 'Viewed a lookbook';
   if (kind === 'event_link_click') return 'Opened an event link';
+  if (kind === 'order_placed') return itemTitle ? `Placed an order · ${itemTitle}` : 'Placed an order';
+  if (kind === 'video_call_requested') return itemTitle ? `Requested a video call · ${itemTitle}` : 'Requested a video call';
+  if (kind === 'wishlist_add') return itemTitle ? `Added to wishlist · ${itemTitle}` : 'Added to wishlist';
   return 'Submitted a review'; // kind === 'review'
 }
 

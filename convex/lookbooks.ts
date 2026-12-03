@@ -72,6 +72,187 @@ function validateMedia(media: MediaItem[]) {
 }
 
 /**
+ * Design spec: docs/superpowers/specs/2026-11-15-customer-orders-design.md
+ * Amendment: docs/superpowers/specs/2026-11-24-sizes-availability-amendment.md
+ *
+ * Stock is no longer counted — these fields track size AVAILABILITY only
+ * (which sizes exist, which are out of stock), shared by addCatalogueItem,
+ * updateCatalogueItem and the projection helper below so they never drift.
+ */
+const SIZE_LITERAL = v.union(
+  v.literal("S"),
+  v.literal("M"),
+  v.literal("L"),
+  v.literal("XL"),
+  v.literal("XXL"),
+);
+const SIZES_ARG = v.array(SIZE_LITERAL);
+type Size = "S" | "M" | "L" | "XL" | "XXL";
+
+// Legacy per-size stock object shape (pre-amendment). Never written anymore —
+// kept only so a "sized" piece that predates this amendment (old M/L/XL/XXL
+// stock keys, no `sizes` array yet) can still have its sizes derived.
+type LegacyStock = {
+  M?: number;
+  L?: number;
+  XL?: number;
+  XXL?: number;
+  FREE?: number;
+};
+
+/**
+ * Design spec: docs/superpowers/specs/2026-11-15-customer-orders-design.md
+ * Amendment: docs/superpowers/specs/2026-11-24-sizes-availability-amendment.md
+ * Amendment: docs/superpowers/specs/2026-11-25-custom-made-and-video-call-notice-amendment.md
+ *
+ * Validates the EFFECTIVE (post-patch) size_mode/sizes/out_of_stock_sizes/
+ * out_of_stock/custom_made combination before insert/patch. "sized" needs at
+ * least one unique size OR custom_made true (so a Custom-made-only piece may
+ * carry zero sizes), out_of_stock_sizes a subset of sizes with no duplicates,
+ * and no separate out_of_stock flag (sizes are flagged individually). "free"
+ * carries no sizes/out_of_stock_sizes/custom_made, only the single
+ * out_of_stock flag. A legacy piece (size_mode undefined) must carry none of
+ * these fields. Throws a ConvexError on any violation so the caller writes
+ * nothing. Legacy "one" is never passed in here directly — callers normalize
+ * it to "free" first (see updateCatalogueItem).
+ */
+function validateSizeAvailability(
+  sizeMode: "sized" | "free" | undefined,
+  sizes: Size[] | undefined,
+  outOfStockSizes: Size[] | undefined,
+  outOfStock: boolean | undefined,
+  customMade: boolean | undefined,
+) {
+  if (sizeMode === undefined) {
+    if (
+      sizes !== undefined ||
+      outOfStockSizes !== undefined ||
+      outOfStock !== undefined ||
+      customMade !== undefined
+    ) {
+      throw new ConvexError("Choose a size type before setting size availability.");
+    }
+    return;
+  }
+  if (sizeMode === "sized") {
+    if (outOfStock !== undefined) {
+      throw new ConvexError("A sized piece marks sizes out of stock individually, not the whole piece.");
+    }
+    const sizeList = sizes ?? [];
+    if (sizeList.length < 1 && customMade !== true) {
+      throw new ConvexError("Choose at least one size, or turn on Custom made, for this piece.");
+    }
+    if (new Set(sizeList).size !== sizeList.length) {
+      throw new ConvexError("Each size can only be chosen once.");
+    }
+    const available = new Set(sizeList);
+    for (const s of outOfStockSizes ?? []) {
+      if (!available.has(s)) {
+        throw new ConvexError("A size can only be marked out of stock if the piece is available in it.");
+      }
+    }
+    if (outOfStockSizes && new Set(outOfStockSizes).size !== outOfStockSizes.length) {
+      throw new ConvexError("Each out-of-stock size can only be listed once.");
+    }
+  } else {
+    // "free"
+    if (sizes !== undefined || outOfStockSizes !== undefined) {
+      throw new ConvexError("Free size pieces do not have a size list.");
+    }
+    if (customMade === true) {
+      throw new ConvexError("Free size cannot be combined with Custom made.");
+    }
+  }
+}
+
+/**
+ * Amendment: docs/superpowers/specs/2026-11-24-sizes-availability-amendment.md
+ * (switch-size-type fix)
+ * Amendment: docs/superpowers/specs/2026-11-25-custom-made-and-video-call-notice-amendment.md
+ *
+ * Drops whichever size-availability fields don't belong to `mode` BEFORE
+ * validation/write — "sized" keeps sizes/out_of_stock_sizes/custom_made and
+ * never an out_of_stock flag; "free" keeps only out_of_stock, never
+ * custom_made; a legacy piece (mode undefined) keeps none of these fields.
+ * Called by both addCatalogueItem and updateCatalogueItem so a field left
+ * over from a DIFFERENT size type (e.g. a stale `out_of_stock: false` still
+ * present after switching to "sized", or `custom_made: true` surviving a
+ * switch to "free") is silently dropped instead of being validated against
+ * the wrong mode's rules.
+ */
+function normalizeSizeFields(
+  mode: "sized" | "free" | undefined,
+  sizes: Size[] | undefined,
+  outOfStockSizes: Size[] | undefined,
+  outOfStock: boolean | undefined,
+  customMade: boolean | undefined,
+): {
+  sizes: Size[] | undefined;
+  out_of_stock_sizes: Size[] | undefined;
+  out_of_stock: boolean | undefined;
+  custom_made: boolean | undefined;
+} {
+  if (mode === "sized") {
+    return { sizes, out_of_stock_sizes: outOfStockSizes, out_of_stock: undefined, custom_made: customMade };
+  }
+  if (mode === "free") {
+    return { sizes: undefined, out_of_stock_sizes: undefined, out_of_stock: outOfStock, custom_made: undefined };
+  }
+  return { sizes: undefined, out_of_stock_sizes: undefined, out_of_stock: undefined, custom_made: undefined };
+}
+
+/**
+ * Design spec: docs/superpowers/specs/2026-11-15-customer-orders-design.md
+ * Amendment: docs/superpowers/specs/2026-11-24-sizes-availability-amendment.md
+ * Amendment: docs/superpowers/specs/2026-11-25-custom-made-and-video-call-notice-amendment.md
+ *
+ * Projects a catalogue_items doc's raw size fields into what every frontend
+ * reader (and orderRequests.placeOrderRequest) needs: size_mode always
+ * resolved to "sized"|"free" (missing legacy -> "free"; legacy "one" -> also
+ * "free", keeping its out_of_stock flag — "One size" is retired as a
+ * mode but existing rows/orders keep working), sizes/out_of_stock_sizes only
+ * present for "sized" pieces, out_of_stock only present for "free" pieces,
+ * custom_made true only when set on a "sized" piece (never on "free"). A
+ * legacy "sized" piece that predates the 2026-11-24 amendment (old per-size
+ * `stock` counts, no `sizes` array yet) has its sizes derived from whichever
+ * of M/L/XL/XXL exist as keys in `stock`, so it keeps showing its real sizes
+ * until the merchant re-saves it through the Edit Stock UI. Exported so
+ * orderRequests.ts validates against the exact same effective availability
+ * the customer is shown.
+ */
+export function projectSizeAvailability(item: {
+  size_mode?: "sized" | "free" | "one";
+  sizes?: Size[];
+  out_of_stock_sizes?: Size[];
+  out_of_stock?: boolean;
+  custom_made?: boolean;
+  stock?: LegacyStock;
+}): {
+  size_mode: "sized" | "free";
+  sizes?: Size[];
+  out_of_stock_sizes?: Size[];
+  out_of_stock?: boolean;
+  custom_made: boolean;
+} {
+  const mode = item.size_mode ?? "free";
+  if (mode !== "sized") {
+    // "free" or legacy "one" both project to "free" — "one" keeps its
+    // out_of_stock flag since both modes share the same single-flag shape.
+    return { size_mode: "free", out_of_stock: item.out_of_stock ?? false, custom_made: false };
+  }
+  let sizes = item.sizes;
+  if (!sizes && item.stock) {
+    sizes = (["M", "L", "XL", "XXL"] as const).filter((k) => item.stock![k] !== undefined);
+  }
+  return {
+    size_mode: "sized",
+    sizes: sizes ?? [],
+    out_of_stock_sizes: item.out_of_stock_sizes ?? [],
+    custom_made: item.custom_made === true,
+  };
+}
+
+/**
  * Packet A (2026-10-01) — finds or lazily creates the one "Current catalogue"
  * home lookbook (kind: "catalogue"). Not an exported query/mutation/action —
  * a plain helper, only callable from inside an already-guarded mutation in
@@ -163,7 +344,15 @@ export const getLookbookById = query({
       .query("catalogue_items")
       .withIndex("by_lookbook", (q) => q.eq("lookbook_id", id))
       .collect();
-    return { ...lb, items: items.filter((i) => i.is_deleted !== true) };
+    // Amendment: docs/superpowers/specs/2026-11-24-sizes-availability-amendment.md —
+    // project size availability for every reader of this query (merchant
+    // hydrateCatalogue AND public lookbook pages — this query has no session guard).
+    return {
+      ...lb,
+      items: items
+        .filter((i) => i.is_deleted !== true)
+        .map((i) => ({ ...i, ...projectSizeAvailability(i) })),
+    };
   },
 });
 
@@ -239,6 +428,15 @@ export const getCustomerCatalogue = query({
       lookbook_id: Id<"lookbooks">;
       // Design spec: docs/superpowers/specs/2026-09-25-product-gallery-design.md
       media?: MediaItem[];
+      // Design spec: docs/superpowers/specs/2026-11-15-customer-orders-design.md
+      // Amendment: docs/superpowers/specs/2026-11-24-sizes-availability-amendment.md
+      // Amendment: docs/superpowers/specs/2026-11-25-custom-made-and-video-call-notice-amendment.md —
+      // the customer lookbook needs these to show the size selector and respect availability.
+      size_mode: "sized" | "free";
+      sizes?: Size[];
+      out_of_stock_sizes?: Size[];
+      out_of_stock?: boolean;
+      custom_made: boolean;
     }> = [];
 
     // Soft-delete filter (2026-09-25-lookbook-delete-design.md decision 2) —
@@ -261,6 +459,7 @@ export const getCustomerCatalogue = query({
           source: lb.source || "manual",
           lookbook_id: lb._id,
           media: item.media, // Design spec: docs/superpowers/specs/2026-09-25-product-gallery-design.md
+          ...projectSizeAvailability(item), // Amendment: docs/superpowers/specs/2026-11-24-sizes-availability-amendment.md
         });
       }
     }
@@ -281,7 +480,9 @@ export const getCatalogueItemById = query({
     const item = await ctx.db.get(id);
     // Soft-delete filter (2026-09-25-lookbook-delete-design.md decision 2).
     if (!item || item.is_deleted === true) return null;
-    return item;
+    // Amendment: docs/superpowers/specs/2026-11-24-sizes-availability-amendment.md —
+    // PublicPiece.jsx (public, unauthenticated) reads this query directly.
+    return { ...item, ...projectSizeAvailability(item) };
   },
 });
 
@@ -385,9 +586,35 @@ export const addCatalogueItem = mutation({
     instagram_link: v.optional(v.string()),
     // Design spec: docs/superpowers/specs/2026-09-25-product-gallery-design.md
     media: v.optional(v.array(MEDIA_ITEM)),
+    // Design spec: docs/superpowers/specs/2026-11-15-customer-orders-design.md
+    // Amendment: docs/superpowers/specs/2026-11-24-sizes-availability-amendment.md
+    // Amendment: docs/superpowers/specs/2026-11-25-custom-made-and-video-call-notice-amendment.md
+    // "one" retired — new pieces are only "sized" or "free".
+    size_mode: v.optional(v.union(v.literal("sized"), v.literal("free"))),
+    sizes: v.optional(SIZES_ARG),
+    out_of_stock_sizes: v.optional(SIZES_ARG),
+    out_of_stock: v.optional(v.boolean()),
+    custom_made: v.optional(v.boolean()),
   },
   handler: async (ctx, { userId, token, ...args }) => {
     await requireMerchantSession(ctx, userId, token);
+
+    // Normalize before validating (switch-size-type fix, amendment 2026-11-24)
+    // — drops any field that doesn't belong to this piece's size_mode (e.g. a
+    // stray out_of_stock sent alongside size_mode "sized") instead of
+    // validating it against the wrong mode's rules.
+    const normalizedSize = normalizeSizeFields(
+      args.size_mode,
+      args.sizes,
+      args.out_of_stock_sizes,
+      args.out_of_stock,
+      args.custom_made,
+    );
+    args.sizes = normalizedSize.sizes;
+    args.out_of_stock_sizes = normalizedSize.out_of_stock_sizes;
+    args.out_of_stock = normalizedSize.out_of_stock;
+    args.custom_made = normalizedSize.custom_made;
+    validateSizeAvailability(args.size_mode, args.sizes, args.out_of_stock_sizes, args.out_of_stock, args.custom_made);
 
     // Packet A (2026-10-01, decision 2) — resolve a missing lookbook_id to
     // the home lookbook, finding or creating it in the same transaction, so
@@ -422,6 +649,16 @@ export const updateCatalogueItem = mutation({
     instagram_link: v.optional(v.string()),
     // Design spec: docs/superpowers/specs/2026-09-25-product-gallery-design.md
     media: v.optional(v.array(MEDIA_ITEM)),
+    // Design spec: docs/superpowers/specs/2026-11-15-customer-orders-design.md
+    // Amendment: docs/superpowers/specs/2026-11-24-sizes-availability-amendment.md
+    // Amendment: docs/superpowers/specs/2026-11-25-custom-made-and-video-call-notice-amendment.md
+    // "one" retired — new writes are only "sized" or "free" (a row already
+    // carrying legacy "one" keeps working, see effectiveMode below).
+    size_mode: v.optional(v.union(v.literal("sized"), v.literal("free"))),
+    sizes: v.optional(SIZES_ARG),
+    out_of_stock_sizes: v.optional(SIZES_ARG),
+    out_of_stock: v.optional(v.boolean()),
+    custom_made: v.optional(v.boolean()),
   },
   handler: async (ctx, { userId, token, id, ...patch }) => {
     await requireMerchantSession(ctx, userId, token);
@@ -429,6 +666,63 @@ export const updateCatalogueItem = mutation({
     const existing = await ctx.db.get(id);
     if (!existing || existing.is_deleted === true) {
       throw new ConvexError("This piece has been deleted.");
+    }
+    // Amendment 2026-11-24 (switch-size-type fix) — validate the EFFECTIVE
+    // size availability this patch leaves the row in. When size_mode is
+    // actually CHANGING, compute the effective values from the NEW mode's
+    // freshly-patched fields only — never merge in the old mode's stale
+    // fields from `existing` (that was the bug: an old `sizes` array
+    // surviving a switch to Free size, or an old `out_of_stock` surviving a
+    // switch to Sized). When size_mode is not changing, keep the existing
+    // "patch value ?? existing value" merge so editing e.g. only
+    // out_of_stock_sizes still checks against the real current `sizes`.
+    if (
+      patch.size_mode !== undefined ||
+      patch.sizes !== undefined ||
+      patch.out_of_stock_sizes !== undefined ||
+      patch.out_of_stock !== undefined ||
+      patch.custom_made !== undefined
+    ) {
+      // Amendment 2026-11-25 — a legacy "one" row has no "one" branch left in
+      // normalizeSizeFields/validateSizeAvailability (retired). When the
+      // patch doesn't touch size_mode, treat the row's existing "one" as the
+      // "free" it already behaves like (same single out_of_stock-flag shape)
+      // so e.g. editing only that row's out_of_stock flag doesn't fail.
+      const existingEffectiveMode = existing.size_mode === "one" ? "free" : existing.size_mode;
+      const modeChanging = patch.size_mode !== undefined && patch.size_mode !== existingEffectiveMode;
+      const effectiveMode = patch.size_mode ?? existingEffectiveMode;
+      const effectiveSizes = modeChanging ? patch.sizes : (patch.sizes ?? existing.sizes);
+      const effectiveOutOfStockSizes = modeChanging
+        ? patch.out_of_stock_sizes
+        : (patch.out_of_stock_sizes ?? existing.out_of_stock_sizes);
+      const effectiveOutOfStock = modeChanging ? patch.out_of_stock : (patch.out_of_stock ?? existing.out_of_stock);
+      const effectiveCustomMade = modeChanging ? patch.custom_made : (patch.custom_made ?? existing.custom_made);
+
+      // Normalize — drops whichever fields don't belong to the effective
+      // mode (e.g. a stale out_of_stock left over from before switching to
+      // "sized") so validation never throws on an irrelevant leftover field.
+      const normalizedSize = normalizeSizeFields(
+        effectiveMode,
+        effectiveSizes,
+        effectiveOutOfStockSizes,
+        effectiveOutOfStock,
+        effectiveCustomMade,
+      );
+      validateSizeAvailability(
+        effectiveMode,
+        normalizedSize.sizes,
+        normalizedSize.out_of_stock_sizes,
+        normalizedSize.out_of_stock,
+        normalizedSize.custom_made,
+      );
+
+      // Write the normalized values back explicitly (including explicit
+      // `undefined`s, which Convex's patch treats as "remove this field")
+      // so the row's stale fields from the old mode actually get cleared.
+      patch.sizes = normalizedSize.sizes;
+      patch.out_of_stock_sizes = normalizedSize.out_of_stock_sizes;
+      patch.out_of_stock = normalizedSize.out_of_stock;
+      patch.custom_made = normalizedSize.custom_made;
     }
     // Design spec: docs/superpowers/specs/2026-09-25-product-gallery-design.md —
     // validate the gallery and mirror the cover into image_url when provided.
